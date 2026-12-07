@@ -47,6 +47,21 @@ curl -X POST 'http://127.0.0.1:8090/sim/run?ramp=100000:240,200000:240,300000:24
 
 The comments in `deploy/docker-compose.yml` say what to point the indexer at and how to open the ports to another host.
 
+## Control page
+
+Open `http://<host>:8090/sim/` in a browser (the root address redirects there). The page is built into the binary and
+loads nothing from anywhere else, so it works on a network without internet access.
+
+- **New run**: pick the workload, list the steps, set the block interval and, if wanted, the node behaviour after each
+  block; the page shows how many transactions and how much archive the run will produce before you start it.
+  "Stop the load" ends a run early.
+- **Live view**: the target rate, the rate generated and the rate the client under test fetched, as tiles and as a chart
+  of the last 5, 15 or 60 minutes, the progress of the run, and the latest blocks. The simulator keeps one sample per
+  second for the last hour, so the chart survives a reload and every viewer sees the same.
+
+The page has no login, like the rest of the port: anyone who can reach it can start a load. Requests to change
+something that a browser sends from a page of another site are refused.
+
 ## A run
 
 A run is a ramp: a list of `<tx/s>:<seconds>` steps. During the run a block is cut every block interval (60 s by
@@ -73,7 +88,11 @@ All on the asset port.
 |---|---|
 | `POST /sim/run?ramp=…` | start a run; 409 while another is in progress |
 | `POST /sim/stop` | end the load now: the open block is closed and the simulator goes idle |
-| `GET /sim/phase` | the counters below plus `phase`: `start`, `idle`, `load` or `flush` |
+| `GET /sim/` | the control page |
+| `GET /sim/phase` | the counters below plus `phase` (`start`, `idle`, `load` or `flush`), the server's time `now`, and `run`: the run in progress or the last one (set, steps, step in progress, start, and at the end its transactions and seconds) |
+| `GET /sim/info` | version, settings and chain sets of this simulator |
+| `GET /sim/history?since=<unix seconds>` | one row per second of the last hour: time, target, generated, fetched by `POST subtree/:hash/txs`, height |
+| `GET /sim/blocks?n=20` | the latest blocks: height, hash, transactions, size, subtrees, time, archive written or not |
 | `GET /sim/stats` | the counters without the phase |
 | `POST /sim/rate?tps=N` | set the rate directly, outside a run |
 | `POST /sim/cut` | cut a block now |

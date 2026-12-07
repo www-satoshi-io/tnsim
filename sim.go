@@ -256,6 +256,9 @@ func (s *Sim) setRate(tps float64) {
 	s.active.Store(act)
 }
 
+// targetRate is the rate asked for, before any post-block dip.
+func (s *Sim) targetRate() float64 { return math.Float64frombits(s.rate.Load()) }
+
 func (s *Sim) curRate() float64 {
 	r := math.Float64frombits(s.rate.Load())
 	if t := s.dipTill.Load(); t != 0 && time.Now().UnixNano() < t {

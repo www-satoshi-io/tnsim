@@ -74,6 +74,13 @@ type runner struct {
 	phase atomic.Value // string
 	abort chan struct{}
 	kafka *kafkaPub
+	run   atomic.Pointer[runInfo] // the run in progress or the last one (nil before the first)
+}
+
+func (r *runner) updRun(f func(*runInfo)) {
+	c := *r.run.Load()
+	f(&c)
+	r.run.Store(&c)
 }
 
 // start runs one load: the ramp steps with a block every interval, then a final block for what is left, a
@@ -89,6 +96,14 @@ func (r *runner) start(steps []rampStep, interval time.Duration, set string, tun
 	r.s.tun.Store(tun)
 	log.Printf("run: set %q, block interval %s, %+v", set, interval, *tun)
 	r.abort = make(chan struct{})
+	info := &runInfo{Set: set, Interval: interval.String(), Started: time.Now().UTC(), StepStarted: time.Now().UTC()}
+	if info.Set == "" {
+		info.Set = "A"
+	}
+	for _, st := range steps {
+		info.Steps = append(info.Steps, runStep{st.tps, st.secs})
+	}
+	r.run.Store(info)
 	go func() {
 		defer r.mu.Unlock()
 		s := r.s
@@ -114,10 +129,12 @@ func (r *runner) start(steps []rampStep, interval time.Duration, set string, tun
 		for i, st := range steps {
 			log.Printf("ramp step %d/%d: %.0f tx/s for %.0f s", i+1, len(steps), st.tps, st.secs)
 			s.setRate(st.tps)
+			r.updRun(func(c *runInfo) { c.Step, c.StepStarted = i, time.Now().UTC() })
 			select {
 			case <-time.After(time.Duration(st.secs * float64(time.Second))):
 			case <-r.abort:
 				log.Printf("run aborted")
+				r.updRun(func(c *runInfo) { c.Aborted = true })
 				break steps
 			}
 		}
@@ -136,6 +153,7 @@ func (r *runner) start(steps []rampStep, interval time.Duration, set string, tun
 		}
 		n := s.nGen.Load() - g0
 		log.Printf("load ended: %d txs in %.1f s (%.0f tx/s average)", n, loadSecs, float64(n)/loadSecs)
+		r.updRun(func(c *runInfo) { c.Step, c.Txs, c.LoadSecs = len(c.Steps), n, loadSecs })
 		for s.Dirty() {
 			<-s.Cut().done
 		}
@@ -148,6 +166,7 @@ func (r *runner) start(steps []rampStep, interval time.Duration, set string, tun
 		if err := saveState(s); err != nil {
 			log.Printf("state save failed: %v", err)
 		}
+		r.updRun(func(c *runInfo) { c.Ended = time.Now().UTC().Format(time.RFC3339) })
 		r.phase.Store("idle")
 		log.Printf("run complete: %s", s)
 	}()
@@ -401,9 +420,16 @@ func main() {
 	mux.HandleFunc("GET /sim/phase", func(w http.ResponseWriter, q *http.Request) {
 		st := s.Stats()
 		st["phase"] = r.phase.Load()
+		st["now"] = time.Now().UTC()
+		if ri := r.run.Load(); ri != nil {
+			st["run"] = ri
+		}
 		writeJSON(w, 200, st)
 	})
-	srv := &http.Server{Addr: *listen, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	hist := &history{}
+	go hist.run(s)
+	controlRoutes(mux, s, cfg, hist, *brokers, *listen)
+	srv := &http.Server{Addr: *listen, Handler: sameOrigin(mux), ReadHeaderTimeout: 10 * time.Second}
 	go func() { log.Fatalf("http: %v", srv.ListenAndServe()) }()
 
 	s.Run()
