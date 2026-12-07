@@ -2,7 +2,9 @@ package main
 
 import (
 	_ "embed"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"runtime"
 	"strconv"
@@ -86,13 +88,20 @@ func (h *history) since(t int64) [][5]float64 {
 	return out
 }
 
-// sameOrigin refuses a POST that a browser sends from a page of another site: without it any web page open in a
-// browser on the same network could start a load. Requests without an Origin header (curl, scripts) pass.
-func sameOrigin(next http.Handler) http.Handler {
+// guardControl protects the routes that change something (POST /sim/…) from web pages of other sites: the port has
+// no login, so without it any page open in a browser that can reach the simulator could start a load.
+//   - A request that names another site as its Origin is refused (requests without one, from curl or scripts, pass).
+//   - The Host header must be an IP address, "localhost" or a name given with -allow-host. This stops DNS rebinding,
+//     where a page makes its own host name resolve to the simulator's address, so that Origin and Host agree.
+func guardControl(next http.Handler, allowHosts map[string]bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/sim/") {
+			if !hostAllowed(r.Host, allowHosts) {
+				httpErr(w, 403, "this simulator takes control requests only at an IP address or localhost, not at the name "+strconv.Quote(hostName(r.Host))+"; use its IP address or start it with -allow-host "+hostName(r.Host))
+				return
+			}
 			if o := r.Header.Get("Origin"); o != "" {
-				if u, err := url.Parse(o); err != nil || u.Host != r.Host {
+				if u, err := url.Parse(o); err != nil || !strings.EqualFold(u.Host, r.Host) {
 					httpErr(w, 403, "cross-origin request refused")
 					return
 				}
@@ -100,6 +109,24 @@ func sameOrigin(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// hostName returns the host of a Host header without port and brackets, in lower case.
+func hostName(hostport string) string {
+	h := hostport
+	if hh, _, err := net.SplitHostPort(hostport); err == nil {
+		h = hh
+	}
+	return strings.ToLower(strings.Trim(h, "[]"))
+}
+
+func hostAllowed(hostport string, allow map[string]bool) bool {
+	h := hostName(hostport)
+	if h == "localhost" || allow[h] {
+		return true
+	}
+	_, err := netip.ParseAddr(h)
+	return err == nil
 }
 
 func controlRoutes(mux *http.ServeMux, s *Sim, cfg Config, hist *history, kafka, listen string) {
@@ -120,7 +147,7 @@ func controlRoutes(mux *http.ServeMux, s *Sim, cfg Config, hist *history, kafka,
 			"state": cfg.StateFile, "subtree_size": cfg.SubtreeSize, "block_interval_secs": cfg.BlockInterval.Seconds(),
 			"keep_blocks": cfg.KeepBlocks, "workers": cfg.Workers, "chain_value": cfg.ChainValue,
 			"chains_per_ktps": cfg.ChainsPerKtps, "tx_bytes": chainTxLen, "tx_fee": chainFee,
-			"sets": map[string]any{"A": cfg.Mode.A, "B": cfg.Mode.B, "C": uint32(cfg.Chains) - cfg.Mode.A - cfg.Mode.B},
+			"sets":        map[string]any{"A": cfg.Mode.A, "B": cfg.Mode.B, "C": uint32(cfg.Chains) - cfg.Mode.A - cfg.Mode.B},
 			"addresses_a": cfg.Mode.NA,
 			"tunables": map[string]any{"persist_base_ms": t.PersistBase.Milliseconds(), "persist_per_mtx_ms": t.PersistPerM.Milliseconds(),
 				"dip_secs": t.DipSecs, "dip_frac": t.DipFrac, "slow_secs": t.SlowSecs, "slow_min_ms": t.SlowMin.Milliseconds(),

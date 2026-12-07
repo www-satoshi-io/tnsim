@@ -6,10 +6,14 @@ IMAGE   ?= tnsim:$(VERSION)
 # Builder image of `make image`; any image with Go >= 1.24 works.
 GO_IMAGE ?= golang:1.24
 
-.PHONY: build vet test selftest usedup-test image clean
+.PHONY: build fmt vet test selftest usedup-test image clean
 
 build:
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o tnsim .
+
+# Fails when a file is not gofmt-formatted.
+fmt:
+	@out="$$(gofmt -l .)"; [ -z "$$out" ] || { echo "not gofmt-formatted:"; echo "$$out"; exit 1; }
 
 vet:
 	$(GO) vet ./...
@@ -23,7 +27,8 @@ test:
 selftest: build
 	./scripts/selftest.sh ./tnsim
 
-# The guard against chains running out of value: a load on a set too small for it must end itself cleanly.
+# The guard against chains running out of value: a load on a set too small for it must end itself cleanly, also on
+# a set of two chains.
 usedup-test: build
 	./scripts/usedup-test.sh ./tnsim
 

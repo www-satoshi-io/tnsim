@@ -12,10 +12,12 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -87,8 +89,15 @@ func (p *probe) kafka(ctx context.Context, brokers, topic string) {
 }
 
 func (p *probe) websocket(ctx context.Context) {
-	u, _ := url.Parse(p.asset)
-	wsURL := "ws://" + u.Host + "/connection/websocket"
+	u, err := url.Parse(p.asset)
+	if err != nil || u.Host == "" {
+		log.Fatalf("-asset %q: want a URL like http://127.0.0.1:8090", p.asset)
+	}
+	scheme := "ws"
+	if u.Scheme == "https" {
+		scheme = "wss"
+	}
+	wsURL := scheme + "://" + u.Host + "/connection/websocket"
 	for ctx.Err() == nil {
 		c, _, err := websocket.DefaultDialer.Dial(wsURL, http.Header{"Origin": {p.asset}})
 		if err != nil {
@@ -306,6 +315,10 @@ func (p *probe) verifyBlock(hash Hash, header []byte) (uint64, uint64, error) {
 				firstErr.CompareAndSwap(nil, err)
 				return
 			}
+			if len(ids) == 0 {
+				firstErr.CompareAndSwap(nil, fmt.Errorf("subtree %s: no transactions in its .subtreeData file", ss))
+				return
+			}
 			if i == 0 && !bytes.Equal(ids[:32], cb[:]) {
 				firstErr.CompareAndSwap(nil, fmt.Errorf("slot 0 of the first subtree is not the coinbase"))
 				return
@@ -360,7 +373,18 @@ func probeMain(args []string) int {
 	go p.blocks(ctx)
 	var lk, lf, lb, lq, ln uint64
 	t0 := time.Now()
-	for range time.Tick(5 * time.Second) {
+	// SIGINT or SIGTERM ends the probe like -secs does: with the summary line and its exit code
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+	tick := time.NewTicker(5 * time.Second)
+	defer tick.Stop()
+	for stop := false; !stop; {
+		select {
+		case <-sig:
+			stop = true
+			continue
+		case <-tick.C:
+		}
 		k, f, b, q, n := p.kAdds.Load(), p.fTxs.Load(), p.fBytes.Load(), p.fReqs.Load(), p.fNanos.Load()
 		var ms float64
 		if q > lq {
@@ -371,7 +395,7 @@ func probeMain(args []string) int {
 			p.fBad.Load()+p.bBad.Load()+p.kBad.Load(), p.fErr.Load())
 		lk, lf, lb, lq, ln = k, f, b, q, n
 		if *secs > 0 && time.Since(t0) > time.Duration(*secs)*time.Second {
-			break
+			stop = true
 		}
 	}
 	fmt.Printf("extended-format bodies: %d\n", p.fEF.Load())

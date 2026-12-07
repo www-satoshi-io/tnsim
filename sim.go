@@ -40,7 +40,7 @@ type Config struct {
 	StateFile     string
 	SubtreeSize   int
 	BlockInterval time.Duration
-	KeepBlocks    int           // blocks whose subtrees stay in memory after they are persisted
+	KeepBlocks    int // blocks whose subtrees stay in memory after they are persisted
 	Workers       int
 	Chains        int
 	ChainValue    uint64
@@ -125,7 +125,7 @@ type Sim struct {
 
 	in      chan *batch
 	cutReq  chan chan *blockJob
-	fill    chan int
+	fill    []chan int // top-up requests, one channel per generator thread
 	ctl     chan func()
 	idxQ    chan idxOp
 	evictQ  chan idxOp
@@ -167,14 +167,15 @@ type Sim struct {
 	slowTill atomic.Int64 // unix nanos
 	dipTill  atomic.Int64
 
-	chains  []chainState
-	rate    atomic.Uint64 // float64 bits, tx/s
-	active  atomic.Int64  // active chains of the selected set
-	setLo   atomic.Int64  // selected chain set [setLo, setHi)
-	setHi   atomic.Int64
-	tun     atomic.Pointer[Tunables]
-	stopGen atomic.Bool
-	lowChain atomic.Int64 // id+1 of a chain found below lowReserve during a run (0: none)
+	chains   []chainState
+	rate     atomic.Uint64 // float64 bits, tx/s
+	active   atomic.Int64  // active chains of the selected set
+	setLo    atomic.Int64  // selected chain set [setLo, setHi)
+	setHi    atomic.Int64
+	tun      atomic.Pointer[Tunables]
+	stopGen  atomic.Bool
+	reserve  atomic.Uint64 // reserve of the selected set, satoshis per chain (see reserveFor)
+	lowChain atomic.Int64  // id+1 of a chain found below its reserve during a run (0: none)
 
 	kafka Publisher
 	ws    Announcer
@@ -199,13 +200,17 @@ type Announcer interface {
 
 func NewSim(cfg Config) *Sim {
 	s := &Sim{cfg: cfg,
-		in: make(chan *batch, 4096), cutReq: make(chan chan *blockJob, 4), fill: make(chan int, 4), ctl: make(chan func()),
+		in: make(chan *batch, 4096), cutReq: make(chan chan *blockJob, 4), ctl: make(chan func()),
 		idxQ: make(chan idxOp, 8192), evictQ: make(chan idxOp, 1<<16), blockQ: make(chan *blockJob, 64), finSem: make(chan struct{}, 8),
 		stPool: make(chan *subtree, 4096),
 		bySeq:  map[uint64]*subtree{}, byHash: map[Hash]*subtree{}, byBlk: map[uint32][]*subtree{},
 		special: map[Hash][2][]byte{}, byBlock: map[Hash]uint32{}, start: time.Now()}
 	for i := range s.idx {
 		s.idx[i].m = make(map[uint64]uint64, 1024)
+	}
+	s.fill = make([]chan int, max(1, cfg.Workers))
+	for i := range s.fill {
+		s.fill[i] = make(chan int, 4)
 	}
 	s.pool.New = func() any {
 		return &batch{ids: make([]byte, 0, 1024*32), body: make([]byte, 0, 1024*chainTxLen)}
@@ -218,42 +223,63 @@ func NewSim(cfg Config) *Sim {
 	return s
 }
 
-// lowReserve is the value below which a chain counts as used up: a run ends when one of its chains gets there, and
-// no run starts on a set that has such a chain. The margin covers what is still generated while a run winds down.
-const lowReserve = chainFee * 4096
+// minReserveTxs is the smallest reserve of a chain, in transactions.
+const minReserveTxs = 4096
 
-// lowChains counts the chains of the selected set that are below lowReserve. Call it while no run is in progress.
-func (s *Sim) lowChains() (n int) {
-	for i := s.setLo.Load(); i < s.setHi.Load(); i++ {
-		if s.chains[i].value < lowReserve {
+// reserveFor returns the reserve of a set of n chains, in satoshis per chain: the last part of a chain's value, kept
+// for the transactions that complete a subtree at a block cut (a top-up, shared out among the generator threads). A
+// run spends a chain only down to its reserve and ends when the first chain gets there, and no run starts on a set
+// that has a chain below it. The reserves of the smallest thread's share cover three top-ups: the one that may be in
+// progress when the first chain gets to its reserve, and the two that closing the run can still ask for.
+func reserveFor(n, workers, subtreeSize int) uint64 {
+	workers = max(1, workers)
+	share := max(1, n/workers)
+	perThread := (subtreeSize + workers - 1) / workers
+	txs := (3*perThread+share-1)/share + 1
+	return uint64(max(minReserveTxs, txs)) * chainFee
+}
+
+// setRange returns the chains [lo, hi) of set "A", "B" or "C".
+func (s *Sim) setRange(name string) (lo, hi int64, err error) {
+	a, b, n := int64(s.cfg.Mode.A), int64(s.cfg.Mode.B), int64(len(s.chains))
+	switch name {
+	case "A":
+		lo, hi = 0, a
+	case "B":
+		lo, hi = a, a+b
+	case "C":
+		lo, hi = a+b, n
+	default:
+		return 0, 0, fmt.Errorf("set: A, B or C")
+	}
+	hi = min(hi, n)
+	lo = min(lo, hi)
+	if hi == lo {
+		return 0, 0, fmt.Errorf("set %s has no chains", name)
+	}
+	if w := int64(s.cfg.Workers); hi-lo < w {
+		return 0, 0, fmt.Errorf("set %s has %d chains, fewer than the %d generator threads: start the simulator with -workers %d or fewer", name, hi-lo, w, hi-lo)
+	}
+	return lo, hi, nil
+}
+
+// lowChains counts the chains of [lo, hi) that are below the reserve of a set of that size. Call it while nothing
+// is generated.
+func (s *Sim) lowChains(lo, hi int64) (n int) {
+	res := reserveFor(int(hi-lo), s.cfg.Workers, s.cfg.SubtreeSize)
+	for i := lo; i < hi; i++ {
+		if s.chains[i].value < res {
 			n++
 		}
 	}
 	return n
 }
 
-// selectSet picks the chain set of the next run: "A", "B" or "C".
-func (s *Sim) selectSet(name string) error {
-	a, b, n := int64(s.cfg.Mode.A), int64(s.cfg.Mode.B), int64(len(s.chains))
-	lo, hi := int64(0), a
-	switch name {
-	case "A", "":
-	case "B":
-		lo, hi = a, a+b
-	case "C":
-		lo, hi = a+b, n
-	default:
-		return fmt.Errorf("set: A, B or C")
-	}
-	if hi > n {
-		hi = n
-	}
-	if hi-lo < int64(s.cfg.Workers) {
-		return fmt.Errorf("set %s has only %d funded chains", name, hi-lo)
-	}
+// selectSet makes [lo, hi) the chain set that is generated on. Call it while nothing is generated.
+func (s *Sim) selectSet(lo, hi int64) {
 	s.setLo.Store(lo)
 	s.setHi.Store(hi)
-	return nil
+	s.reserve.Store(reserveFor(int(hi-lo), s.cfg.Workers, s.cfg.SubtreeSize))
 }
 
 func (s *Sim) setRate(tps float64) {
@@ -294,10 +320,12 @@ func (s *Sim) newSubtree(first bool) *subtree {
 			body: make([]byte, 0, c*chainTxLen)}
 	}
 	s.nextSeq++
+	st.mu.Lock() // a reader may still hold a recycled subtree for a moment
 	st.seq, st.n, st.first, st.feeSum, st.coinbase, st.height = s.nextSeq, 0, false, 0, nil, 0
 	st.body = st.body[:0]
 	st.offs[0] = 0
 	st.final, st.files, st.indexed = make(chan struct{}), make(chan struct{}), make(chan struct{})
+	st.mu.Unlock()
 	if first {
 		s.makeFirst(st)
 	}
@@ -590,7 +618,7 @@ func (s *Sim) assembler() {
 
 // tryCut closes a block when its content is whole subtrees: every block is a run of complete subtrees whose
 // first carries the coinbase placeholder, or one incomplete subtree, or nothing but the coinbase. A subtree in
-// progress behind complete ones is given up to a second to fill, then topped up.
+// progress behind complete ones is given up to a second to fill, then topped up by the generator threads.
 func (s *Sim) tryCut() {
 	var subs []*subtree
 	switch {
@@ -619,11 +647,20 @@ func (s *Sim) tryCut() {
 		}
 		if now.Sub(s.cutSince) > wait && now.Sub(s.lastFill) > time.Second {
 			s.lastFill = now
-			select {
-			case s.fill <- s.cfg.SubtreeSize - s.cur.n:
-				s.nTopUp.Add(1)
-			default:
+			need, w := s.cfg.SubtreeSize-s.cur.n, len(s.fill)
+			for i, c := range s.fill { // shared out among the generator threads, so it goes round the whole set
+				n := need / w
+				if i < need%w {
+					n++
+				}
+				if n > 0 {
+					select {
+					case c <- n:
+					default:
+					}
+				}
 			}
+			s.nTopUp.Add(1)
 		}
 		return
 	}
@@ -832,7 +869,8 @@ func (s *Sim) submit(txs [][]byte, fees []uint32, parents []Hash, vouts []uint32
 }
 
 // fund gives chains [from, to) their first output: a coinbase output feeds one fan-out transaction whose
-// outputs feed fan-outs of up to 2,000 chain outputs each. Two blocks are cut (coinbase, then the fan-outs).
+// outputs feed fan-outs of up to 2,000 chain outputs each. Two blocks are cut (coinbase, then the fan-outs); more when
+// the fan-outs do not fit one subtree.
 func (s *Sim) fund(from, to int) {
 	const group = 2000
 	rng := wyrand(uint64(from)*7919 + 12345)
@@ -892,9 +930,15 @@ func (s *Sim) fund(from, to int) {
 		}
 	}
 	s.spMu.Unlock()
-	s.submit(txs, fees, parents, vouts)
-	<-s.Cut().done
-	log.Printf("funded chains %d..%d: %d fan-out transactions, height %d", from, to-1, len(txs), s.tip.Load().Height)
+	// a block per portion that fits one subtree beside the coinbase: no top-up is needed, which the generator
+	// threads could not deliver yet
+	for part := max(1, s.cfg.SubtreeSize-1); len(txs) > 0; {
+		k := min(part, len(txs))
+		s.submit(txs[:k], fees[:k], parents[:k], vouts[:k])
+		<-s.Cut().done
+		txs, fees, parents, vouts = txs[k:], fees[k:], parents[k:], vouts[k:]
+	}
+	log.Printf("funded chains %d..%d: %d fan-out transactions, height %d", from, to-1, nGroups+1, s.tip.Load().Height)
 }
 
 // ---- workers --------------------------------------------------------------------------------------------------
@@ -905,9 +949,9 @@ func (s *Sim) worker(w int) {
 	lo, hi := 0, 0
 	cursor, fillCursor := 0, 0
 	next := time.Now()
-	// gen makes n transactions on the worker's active chains. A top-up (spread) goes round all chains of the
-	// worker's share of the set instead, so that the transactions completing a subtree at a block cut do not all
-	// land on the few chains that are active at a low rate.
+	// gen makes n transactions on the worker's active chains, each spent only down to its reserve. A top-up (spread)
+	// goes round all chains of the worker's share of the set instead, so that the transactions completing a subtree
+	// at a block cut do not all land on the few chains that are active at a low rate, and may use the reserves.
 	gen := func(n int, spread bool) {
 		for n > 0 {
 			k := n
@@ -930,21 +974,22 @@ func (s *Sim) worker(w int) {
 			if act > hi-lo {
 				act = hi - lo
 			}
-			cur := &cursor
+			res := s.reserve.Load()
+			cur, least := &cursor, res
 			if spread {
-				act, cur = hi-lo, &fillCursor
+				act, cur, least = hi-lo, &fillCursor, chainFee+1
 			}
 			made := 0
 			for ; made < k; made++ {
 				var id uint32
 				var c *chainState
-				for tries := 0; tries < act; tries++ { // the next chain that can still pay a fee
+				for tries := 0; tries < act; tries++ { // the next chain that may still be spent
 					if *cur >= act {
 						*cur = 0
 					}
 					id = uint32(lo + *cur)
 					*cur++
-					if s.chains[id].value > chainFee {
+					if s.chains[id].value >= least {
 						c = &s.chains[id]
 						break
 					}
@@ -956,11 +1001,11 @@ func (s *Sim) worker(w int) {
 				h := buildChainTx(b.body[made*chainTxLen:(made+1)*chainTxLen], id, c, s.cfg.Mode, &rng)
 				copy(b.ids[made*32:], h[:])
 				rec = appendTxMetaEntry(rec, h, chainFee, chainTxLen, parent, vout)
-				if c.value < lowReserve {
+				if c.value < res {
 					s.lowChain.CompareAndSwap(0, int64(id)+1)
 				}
 			}
-			if made < k { // every chain in reach is spent
+			if made < k { // every chain in reach is down to its reserve (a top-up: has nothing left)
 				if spread {
 					// a subtree cannot be completed, so no further block can be cut: there is nothing to continue
 					log.Fatalf("chains %d..%d have no value left (each got -chain-value at funding and pays %d satoshis per transaction): start a new chain", lo, hi-1, chainFee)
@@ -980,10 +1025,7 @@ func (s *Sim) worker(w int) {
 	}
 	idle := time.NewTimer(time.Hour)
 	for {
-		var fillC chan int
-		if w == 0 {
-			fillC = s.fill
-		}
+		fillC := s.fill[w]
 		perW := s.curRate() / float64(W)
 		if s.stopGen.Load() {
 			perW = 0

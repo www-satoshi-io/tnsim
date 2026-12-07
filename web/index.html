@@ -274,13 +274,13 @@ async function start() {
   busy = true; buttons();
   try { await getJSON("/sim/run?" + q, { method: "POST" }); say("Run started."); }
   catch (e) { say("Not started: " + e.message, true); }
-  busy = false; tick(true);
+  busy = false; tick();
 }
 async function stop() {
   busy = true; buttons();
   try { await getJSON("/sim/stop", { method: "POST" }); say("Stopping: the open block is closed, then the simulator goes idle."); }
   catch (e) { say("Stop failed: " + e.message, true); }
-  busy = false; tick(true);
+  busy = false; tick();
 }
 function buttons() {
   const p = phase && phase.phase;
@@ -410,18 +410,21 @@ async function blocks() {
 }
 
 // ---- polling ----
-let timer = null;
-async function tick(now) {
-  clearTimeout(timer);
+let timer = null, polling = false, again = false;
+async function tick() {
+  if (polling) { again = true; return; } // one poll at a time: two at once would append the same samples twice
+  polling = true; clearTimeout(timer);
   try {
     if (!info) { info = await getJSON("/sim/info"); setup(); }
     const since = H.length ? H[H.length - 1][0] : 0;
     const [p, h] = await Promise.all([getJSON("/sim/phase"), getJSON("/sim/history?since=" + since)]);
-    phase = p; H = H.concat(h.rows); if (H.length > 3600) H = H.slice(-3600);
+    phase = p; H = H.concat(h.rows.filter(r => r[0] > since)); if (H.length > 3600) H = H.slice(-3600);
     showPhase(false); tiles(); progress(); draw(); samplesTable();
     const key = p.height + ":" + p.persisted;
     if (key !== lastHeight) { lastHeight = key; await blocks(); }
   } catch (e) { if (phase) showPhase(true); else { $("badge").className = "badge lost"; $("phase").textContent = "No connection to the simulator"; } }
+  polling = false;
+  if (again) { again = false; tick(); return; }
   timer = setTimeout(tick, 1000);
 }
 $("start").onclick = start; $("stop").onclick = stop;

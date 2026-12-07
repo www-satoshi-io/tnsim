@@ -41,6 +41,14 @@ func httpErr(w http.ResponseWriter, code int, msg string) {
 
 var bufPool = sync.Pool{New: func() any { b := make([]byte, 0, 2<<20); return &b }}
 
+// putBuf returns a buffer to the pool unless one large answer has grown it beyond what is worth keeping.
+func putBuf(bp *[]byte, b []byte) {
+	if cap(b) <= 16<<20 {
+		*bp = b[:0]
+		bufPool.Put(bp)
+	}
+}
+
 func (s *Sim) Handler(ws http.Handler) http.Handler {
 	mux := http.NewServeMux()
 	api := "/api/v1"
@@ -178,24 +186,41 @@ func (s *Sim) Handler(ws http.Handler) http.Handler {
 		st := s.byHash[h]
 		s.regMu.RUnlock()
 		if st != nil {
+			// copied under the lock and written after it: a client that reads slowly must not hold up the eviction
+			// of the subtree (its memory is reused afterwards)
+			bp := bufPool.Get().(*[]byte)
 			st.mu.RLock()
-			if st.seq != 0 && st.root == h {
-				n, _ := w.Write(st.ids[:st.n*32])
-				st.mu.RUnlock()
-				s.bytesOut.Add(uint64(n))
-				return
+			ok := st.seq != 0 && st.root == h
+			out := (*bp)[:0]
+			if ok {
+				out = append(out, st.ids[:st.n*32]...)
 			}
 			st.mu.RUnlock()
+			if ok {
+				n, _ := w.Write(out)
+				s.bytesOut.Add(uint64(n))
+			}
+			putBuf(bp, out)
+			if ok {
+				return
+			}
 		}
-		// out of memory: the archive's .subtree file (56-byte head, 48 bytes per node)
+		// no longer in memory: the archive's .subtree file (64-byte head, 48 bytes per node)
+		if s.cfg.DataDir == "" {
+			httpErr(w, 404, "subtree not found")
+			return
+		}
 		b, err := os.ReadFile(s.subtreePath(h, ".subtree"))
 		if err != nil || len(b) < 64 {
 			httpErr(w, 404, "subtree not found")
 			return
 		}
-		n := int(binary.LittleEndian.Uint64(b[56:]))
+		n := (len(b) - 64) / 48
+		if c := binary.LittleEndian.Uint64(b[56:]); c < uint64(n) {
+			n = int(c)
+		}
 		out := make([]byte, 0, n*32)
-		for i := 0; i < n && 64+i*48+32 <= len(b); i++ {
+		for i := 0; i < n; i++ {
 			out = append(out, b[64+i*48:64+i*48+32]...)
 		}
 		_, _ = w.Write(out)
@@ -219,8 +244,11 @@ func (s *Sim) Handler(ws http.Handler) http.Handler {
 			httpErr(w, 404, "subtree "+h.String()+" not found")
 			return
 		}
-		ids, err := io.ReadAll(io.LimitReader(r.Body, 64<<20))
-		if err != nil || len(ids)%32 != 0 {
+		st.mu.RLock()
+		most := int64(st.n) * 32 // no request needs more txids than the subtree has nodes
+		st.mu.RUnlock()
+		ids, err := io.ReadAll(io.LimitReader(r.Body, most+1))
+		if err != nil || len(ids)%32 != 0 || int64(len(ids)) > most {
 			httpErr(w, 400, "invalid request body")
 			return
 		}
@@ -262,8 +290,7 @@ func (s *Sim) Handler(ws http.Handler) http.Handler {
 				s.spMu.RUnlock()
 				if !ok {
 					s.nPostMiss.Add(1)
-					*bp = out
-					bufPool.Put(bp)
+					putBuf(bp, out)
 					httpErr(w, 404, "transaction not found")
 					return
 				}
@@ -276,8 +303,7 @@ func (s *Sim) Handler(ws http.Handler) http.Handler {
 		s.nPostTx.Add(uint64(len(ids) / 32))
 		s.bytesOut.Add(uint64(n))
 		s.postNanos.Add(uint64(time.Since(t0)))
-		*bp = out
-		bufPool.Put(bp)
+		putBuf(bp, out)
 	})
 
 	// GET tx/:hash: Extended Format, as the node serves it.
@@ -317,6 +343,10 @@ func (s *Sim) Handler(ws http.Handler) http.Handler {
 			httpErr(w, 400, "invalid hash")
 			return
 		}
+		if s.cfg.DataDir == "" {
+			httpErr(w, 404, "not found")
+			return
+		}
 		hs := h.String()
 		serveArchive(w, filepath.Join(s.cfg.DataDir, "blockstore", hs[62:], hs+".block"))
 	})
@@ -326,26 +356,25 @@ func (s *Sim) Handler(ws http.Handler) http.Handler {
 			httpErr(w, 400, "invalid hash")
 			return
 		}
+		if s.cfg.DataDir == "" {
+			httpErr(w, 404, "not found")
+			return
+		}
 		serveArchive(w, s.subtreePath(h, ".subtreeData"))
 	})
 
 	// simulator controls
 	mux.HandleFunc("GET /sim/stats", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, s.Stats()) })
-	mux.HandleFunc("POST /sim/rate", func(w http.ResponseWriter, r *http.Request) {
-		v, err := strconv.ParseFloat(r.URL.Query().Get("tps"), 64)
-		if err != nil || v < 0 {
-			httpErr(w, 400, "tps=<number>")
-			return
-		}
-		s.setRate(v)
-		writeJSON(w, 200, s.Stats())
-	})
 	mux.HandleFunc("POST /sim/cut", func(w http.ResponseWriter, r *http.Request) {
 		j := s.Cut()
 		writeJSON(w, 200, map[string]any{"height": j.height, "subtrees": len(j.subs)})
 	})
 	mux.HandleFunc("GET /sim/tx/{hash}/hex", func(w http.ResponseWriter, r *http.Request) {
-		h, _ := hashFromStr(r.PathValue("hash"))
+		h, ok := hashFromStr(r.PathValue("hash"))
+		if !ok {
+			httpErr(w, 400, "invalid hash")
+			return
+		}
 		if b, found := s.lookup(h[:], nil); found {
 			_, _ = w.Write([]byte(hex.EncodeToString(b)))
 			return

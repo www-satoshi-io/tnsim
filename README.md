@@ -32,6 +32,7 @@ Build (Go 1.24 or newer) and check, or install with `go install github.com/www-s
 make build        # ./tnsim
 make test         # golden checks against captures from a real Teranode, unit tests
 make selftest     # a short load on 127.0.0.1, every transaction and block verified
+make usedup-test  # chains running out of value: the load must end itself cleanly
 ```
 
 Run a simulator without Kafka and send it a load:
@@ -65,7 +66,10 @@ loads nothing from anywhere else, so it works on a network without internet acce
 
 The page has no login, like the rest of the port: anyone who can reach it can start a load. That is why the simulator
 listens on `127.0.0.1` unless told otherwise; with `-listen <address>:8090` on a private network it logs a warning at
-start. Requests to change something that a browser sends from a page of another site are refused.
+start. Two checks keep web pages of other sites from starting a load through a browser that can reach the simulator:
+a request to change something (`POST /sim/…`) is refused when it comes from another site's page, and it is accepted
+only at an IP address or `localhost`. To send such requests to a host name, start the simulator with
+`-allow-host <name>`.
 
 ## A run
 
@@ -99,7 +103,6 @@ All on the asset port.
 | `GET /sim/history?since=<unix seconds>` | one row per second of the last hour: time, target, generated, fetched by `POST subtree/:hash/txs`, height |
 | `GET /sim/blocks?n=20` | the latest blocks: height, hash, transactions, size, subtrees, time, archive written or not |
 | `GET /sim/stats` | the counters without the phase |
-| `POST /sim/rate?tps=N` | set the rate directly, outside a run |
 | `POST /sim/cut` | cut a block now |
 | `GET /sim/tx/:hash/hex` | a transaction still held in memory, as hex |
 
@@ -107,7 +110,7 @@ Parameters of `/sim/run`:
 
 | Parameter | Meaning | Default |
 |---|---|---|
-| `ramp` | `<tx/s>:<seconds>[,…]` | required |
+| `ramp` | `<tx/s>:<seconds>[,…]`; a rate of 0 is a pause | required |
 | `set` | `A`, `B` or `C` | `A` |
 | `interval` | block interval, at least `1s` | `-block-interval` |
 | `persist_base`, `persist_per_mtx` | the archive becomes visible (`block_persister_height` rises) this long after a block's header: fixed part plus a part per million transactions | `3s`, `700ms` |
@@ -130,17 +133,18 @@ line every 10 seconds.
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `-listen` | `127.0.0.1:8090` | asset HTTP, websocket and control page address (no login: open it only to a private network) |
+| `-listen` | `127.0.0.1:8090`, or `$TNSIM_LISTEN` | asset HTTP, websocket and control page address (no login: open it only to a private network). The container image sets `TNSIM_LISTEN=0.0.0.0:8090`: there the port mapping decides who gets in |
+| `-allow-host` | none | host names at which `POST /sim/…` is accepted, comma-separated; IP addresses and `localhost` always are |
 | `-kafka` | empty = no Kafka | brokers for the `txmeta` topic (created with `-kafka-partitions` 32 and `-kafka-retention-ms` 900000 if missing); a broker of its own, never one a real node uses |
 | `-data` | empty = no files | archive root |
 | `-state` | empty = not saved | chain state file; with it a restart continues the same chain |
 | `-chains-a`, `-chains-b`, `-chains-c`, `-addresses-a` | 64000, 0, 0, 2 | the chain sets; they are fixed once a chain exists (only set C can grow) |
-| `-chain-value` | 10,000,000 | satoshis per chain at funding |
+| `-chain-value` | 10,000,000 | satoshis per chain at funding; must be more than a chain's reserve (see Known limits) |
 | `-subtree-size` | 32768 | leaves per subtree, a power of two |
 | `-block-interval` | `60s` | block interval during a run |
 | `-keep-blocks` | 3 | persisted blocks whose transactions stay in memory |
 | `-workers` | half the CPUs | generator goroutines |
-| `-ramp`, `-set`, `-exit-after-run` | | start one run at once, and optionally exit after it |
+| `-ramp`, `-set`, `-exit-after-run` | | start one run at once, and optionally exit after it: exit code 0 when the run ran to its end, 1 when it was cut short |
 
 ## How it models a node, and where it differs
 
@@ -167,14 +171,16 @@ line every 10 seconds.
 - `tnsim probe` is a stand-in for an indexer's intake, for checking a feed end to end without an indexer. It counts
   the `txmeta` ADDs, follows the websocket, fetches every announced subtree's transactions and re-hashes each body,
   follows the headers, and verifies each persisted block's merkle root from the archive files. It works against a
-  real node too.
+  real node too (with an `https` asset address it uses `wss` for the websocket).
 
   ```sh
   tnsim probe -asset http://127.0.0.1:8090 -kafka 127.0.0.1:9094 -archive /path/to/archive -secs 300
   ```
 
   It ends with one line, `SUMMARY kafka_adds=… fetched_verified=… subtrees=… blocks=… block_txs=… bad=… errors=…`,
-  and exit code 1 if anything was bad.
+  and exit code 1 if anything was bad. SIGINT or SIGTERM ends it the same way as `-secs`.
+- `make usedup-test` runs a load on chains with too little value and expects the simulator to end it cleanly;
+  `make fmt vet` are the static checks.
 
 ## Capacity and cost
 
@@ -193,23 +199,28 @@ bad); the simulator itself used about 2.5 cores at 500,000 tx/s. With an indexer
 ## State and restarts
 
 With `-state` the simulator saves the chain's headers and every chain's tip after funding, after every run and at
-SIGTERM, and a restart continues the same chain. A crash in the middle of a run loses the state of that run: start a
+SIGTERM or SIGINT, and a restart continues the same chain. At the signal it first ends the load and closes the open
+block; a second signal makes it exit at once, without that. A crash or such an exit in the middle of a run loses the
+state of that run: start a
 new chain (empty archive, state and Kafka topic) and give the indexer a fresh database. The chain sets and
 `-chain-value` must be the same at every start of one chain.
 
 ## Known limits
 
-- A chain lasts `-chain-value` / 22 transactions (about 454,000 at the default). When a chain of the set in use gets
-  down to its last 4,096 transactions the load is ended (the run closes its blocks as usual and says why), and no
-  further run starts on that set: use another set or start a new chain. The chains at the start of a set are used
-  first, so a set counts as used up when those are, even if others have value left.
+- A chain lasts `-chain-value` / 22 transactions (about 454,000 at the default). The last part of it is a reserve for
+  the transactions that complete a subtree at a block cut: 4,096 transactions, more on a set that has few chains per
+  generator thread (two chains on two threads keep about 49,000 each). A run spends a chain only down to its reserve.
+  When the first chain of the set in use gets there the load is ended (the run closes its blocks as usual and says
+  why), and no further run starts on that set: use another set or start a new chain. The chains at the start of a set
+  are used first, so a set counts as used up when those are, even if others have value left. A `-chain-value` that is
+  not above the reserve is refused at start, and so is a run on a set with fewer chains than generator threads.
 - Blocks hold whole subtrees, so a block cut that finds a subtree still filling after a second completes it with extra
   transactions. Below about one subtree per second the delivered rate is therefore above the target (20,000 tx/s asked
   with 5-second blocks gave 21,300; 100,000 asked gave 100,064). `generated` is the truth; a smaller `-subtree-size`
   narrows the gap.
 - One chain per archive and state file, no reorganisations, no authentication.
-- The transactions that complete a subtree at a block cut go round all chains of the set, not only the ones in use at
-  the current rate.
+- The transactions that complete a subtree at a block cut are shared out among the generator threads and go round all
+  chains of the set, not only the ones in use at the current rate.
 
 ## Status
 

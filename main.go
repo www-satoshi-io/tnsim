@@ -45,6 +45,34 @@ type rampStep struct {
 	secs float64
 }
 
+// Limits of a ramp step: far above anything a machine delivers, low enough to keep every later conversion in range.
+const (
+	maxRampTps  = 1e9
+	maxStepSecs = 366 * 86400
+)
+
+// check refuses settings outside their range (and NaN).
+func (t *Tunables) check() error {
+	for _, f := range []struct {
+		name string
+		v    float64
+		most float64
+	}{{"dip_secs", t.DipSecs, 86400}, {"dip_frac", t.DipFrac, 1}, {"slow_secs", t.SlowSecs, 86400}} {
+		if !(f.v >= 0 && f.v <= f.most) {
+			return fmt.Errorf("%s: a number from 0 to %.0f", f.name, f.most)
+		}
+	}
+	for _, d := range []struct {
+		name string
+		v    time.Duration
+	}{{"persist_base", t.PersistBase}, {"persist_per_mtx", t.PersistPerM}, {"slow_min", t.SlowMin}, {"slow_max", t.SlowMax}} {
+		if d.v < 0 || d.v > time.Hour {
+			return fmt.Errorf("%s: a duration from 0 to 1h", d.name)
+		}
+	}
+	return nil
+}
+
 func parseRamp(spec string) ([]rampStep, error) {
 	var out []rampStep
 	for _, p := range strings.Split(spec, ",") {
@@ -58,8 +86,9 @@ func parseRamp(spec string) ([]rampStep, error) {
 		}
 		t, e1 := strconv.ParseFloat(a, 64)
 		d, e2 := strconv.ParseFloat(b, 64)
-		if e1 != nil || e2 != nil || t < 0 || d <= 0 {
-			return nil, fmt.Errorf("ramp step %q: bad numbers", p)
+		// !(…) also refuses NaN, which every comparison lets through
+		if e1 != nil || e2 != nil || !(t >= 0 && t <= maxRampTps) || !(d > 0 && d <= maxStepSecs) {
+			return nil, fmt.Errorf("ramp step %q: want a rate from 0 to %.0f tx/s and a duration of up to %.0f seconds", p, float64(maxRampTps), float64(maxStepSecs))
 		}
 		out = append(out, rampStep{t, d})
 	}
@@ -70,12 +99,47 @@ func parseRamp(spec string) ([]rampStep, error) {
 }
 
 type runner struct {
-	s     *Sim
-	mu    sync.Mutex
-	phase atomic.Value // string
-	abort chan struct{}
-	kafka *kafkaPub
-	run   atomic.Pointer[runInfo] // the run in progress or the last one (nil before the first)
+	s      *Sim
+	mu     sync.Mutex   // held for the length of a run
+	phase  atomic.Value // string
+	stopMu sync.Mutex
+	abort  chan struct{} // closed to end the load of the run in progress; guarded by stopMu
+	kafka  *kafkaPub
+	run    atomic.Pointer[runInfo] // the run in progress or the last one (nil before the first)
+}
+
+// stop ends the load of the run in progress, if there is one.
+func (r *runner) stop() {
+	r.stopMu.Lock()
+	defer r.stopMu.Unlock()
+	if r.abort != nil {
+		select {
+		case <-r.abort:
+		default:
+			close(r.abort)
+		}
+	}
+}
+
+// waitStep waits out one ramp step. It returns early when the load is stopped (ended true) or when a chain of the
+// set has got down to its reserve (ended true, with a note that says so).
+func (r *runner) waitStep(abort chan struct{}, d time.Duration) (ended bool, note string) {
+	end := time.NewTimer(d)
+	defer end.Stop()
+	watch := time.NewTicker(100 * time.Millisecond)
+	defer watch.Stop()
+	for {
+		select {
+		case <-end.C:
+			return false, ""
+		case <-abort:
+			return true, ""
+		case <-watch.C:
+			if id := r.s.lowChain.Load(); id != 0 {
+				return true, fmt.Sprintf("the load was ended because chain %d of the set is down to its reserve of %d satoshis: the set is used up", id-1, r.s.reserve.Load())
+			}
+		}
+	}
 }
 
 func (r *runner) updRun(f func(*runInfo)) {
@@ -87,30 +151,33 @@ func (r *runner) updRun(f func(*runInfo)) {
 // start runs one load: the ramp steps with a block every interval, then a final block for what is left, a
 // state save, and back to idle.
 func (r *runner) start(steps []rampStep, interval time.Duration, set string, tun *Tunables) error {
+	if set == "" {
+		set = "A"
+	}
 	if !r.mu.TryLock() {
 		return fmt.Errorf("a run is in progress")
 	}
-	if err := r.s.selectSet(set); err != nil {
+	// the set is only selected once it is known to be usable: a refused run changes nothing
+	lo, hi, err := r.s.setRange(set)
+	if err == nil {
+		if n := r.s.lowChains(lo, hi); n > 0 {
+			err = fmt.Errorf("set %s is used up: %d of its chains are down to their reserve of %d satoshis (each got %d at funding and pays %d per transaction); use another set or start a new chain",
+				set, n, reserveFor(int(hi-lo), r.s.cfg.Workers, r.s.cfg.SubtreeSize), r.s.cfg.ChainValue, chainFee)
+		}
+	}
+	if err != nil {
 		r.mu.Unlock()
 		return err
 	}
-	if n := r.s.lowChains(); n > 0 {
-		r.mu.Unlock()
-		name := set
-		if name == "" {
-			name = "A"
-		}
-		return fmt.Errorf("set %s is used up: %d of its chains have less than %d satoshis left (each got %d at funding and pays %d per transaction); use another set or start a new chain",
-			name, n, lowReserve, r.s.cfg.ChainValue, chainFee)
-	}
+	r.s.selectSet(lo, hi)
 	r.s.lowChain.Store(0)
 	r.s.tun.Store(tun)
-	log.Printf("run: set %q, block interval %s, %+v", set, interval, *tun)
-	r.abort = make(chan struct{})
+	log.Printf("run: set %s, block interval %s, %+v", set, interval, *tun)
+	abort := make(chan struct{})
+	r.stopMu.Lock()
+	r.abort = abort
+	r.stopMu.Unlock()
 	info := &runInfo{Set: set, Interval: interval.String(), Started: time.Now().UTC(), StepStarted: time.Now().UTC()}
-	if info.Set == "" {
-		info.Set = "A"
-	}
 	for _, st := range steps {
 		info.Steps = append(info.Steps, runStep{st.tps, st.secs})
 	}
@@ -136,33 +203,18 @@ func (r *runner) start(steps []rampStep, interval time.Duration, set string, tun
 				}
 			}
 		}()
-	steps:
 		for i, st := range steps {
 			log.Printf("ramp step %d/%d: %.0f tx/s for %.0f s", i+1, len(steps), st.tps, st.secs)
 			s.setRate(st.tps)
 			r.updRun(func(c *runInfo) { c.Step, c.StepStarted = i, time.Now().UTC() })
-			end := time.After(time.Duration(st.secs * float64(time.Second)))
-			watch := time.NewTicker(100 * time.Millisecond)
-		wait:
-			for {
-				select {
-				case <-end:
-					watch.Stop()
-					break wait
-				case <-r.abort:
-					watch.Stop()
-					log.Printf("run aborted")
-					r.updRun(func(c *runInfo) { c.Aborted = true })
-					break steps
-				case <-watch.C:
-					if id := s.lowChain.Load(); id != 0 {
-						watch.Stop()
-						note := fmt.Sprintf("the load was ended because chain %d of the set has less than %d satoshis left: the set is used up", id-1, lowReserve)
-						log.Printf("run: %s", note)
-						r.updRun(func(c *runInfo) { c.Aborted, c.Note = true, note })
-						break steps
-					}
+			if ended, note := r.waitStep(abort, time.Duration(st.secs*float64(time.Second))); ended {
+				if note == "" {
+					log.Printf("run: the load was stopped on request")
+				} else {
+					log.Printf("run: %s", note)
 				}
+				r.updRun(func(c *runInfo) { c.Aborted, c.Note = true, note })
+				break
 			}
 		}
 		s.setRate(0)
@@ -329,7 +381,12 @@ func main() {
 	var cfg Config
 	var tun Tunables
 	var setA, setB, setC int
-	listen := flag.String("listen", "127.0.0.1:8090", "asset HTTP, websocket and control page address; it has no login, so open it only to a private network")
+	listenDefault := "127.0.0.1:8090"
+	if v := os.Getenv("TNSIM_LISTEN"); v != "" { // the container image sets it: there the port mapping decides who gets in
+		listenDefault = v
+	}
+	listen := flag.String("listen", listenDefault, "asset HTTP, websocket and control page address (default also from $TNSIM_LISTEN); it has no login, so open it only to a private network")
+	allowHost := flag.String("allow-host", "", "host names under which control requests (POST /sim/…) are accepted, comma-separated; IP addresses and localhost always are")
 	brokers := flag.String("kafka", "", "Kafka brokers for the txmeta topic (empty: no Kafka); a broker of its own, NEVER one a real node uses")
 	topic := flag.String("kafka-topic", "txmeta", "txmeta topic")
 	parts := flag.Int("kafka-partitions", 32, "partitions when the topic is created")
@@ -363,6 +420,36 @@ func main() {
 	}
 	if setA < 0 || setB < 0 || setC < 0 || cfg.Mode.NA == 0 || setA+setB+setC == 0 {
 		log.Fatalf("-chains-a/-b/-c must not be negative, one must be set, and -addresses-a must be at least 1")
+	}
+	if cfg.Workers < 1 || cfg.Workers > 4096 || cfg.KeepBlocks < 0 || cfg.BlockInterval < time.Second {
+		log.Fatalf("-workers must be 1 to 4096, -keep-blocks not negative and -block-interval at least 1s")
+	}
+	if !(cfg.ChainsPerKtps >= 0 && cfg.ChainsPerKtps <= 1e9) {
+		log.Fatalf("-chains-per-ktps must be a number from 0 up")
+	}
+	if err := tun.check(); err != nil {
+		log.Fatalf("flags: %v", err)
+	}
+	if int64(setA)+int64(setB)+int64(setC) >= specialID {
+		log.Fatalf("too many chains")
+	}
+	// a chain's value must be more than its reserve, or no run could ever start on its set; said before anything is funded
+	for _, set := range []struct {
+		name string
+		n    int
+	}{{"A", setA}, {"B", setB}, {"C", setC}} {
+		if set.n < cfg.Workers {
+			continue // empty, or too small for the generator threads: a run on it is refused with that reason
+		}
+		if res := reserveFor(set.n, cfg.Workers, cfg.SubtreeSize); cfg.ChainValue <= res {
+			log.Fatalf("-chain-value %d is too small for set %s (%d chains, %d generator threads, subtrees of %d): each chain keeps a reserve of %d satoshis for completing subtrees at block cuts, so it needs more than that", cfg.ChainValue, set.name, set.n, cfg.Workers, cfg.SubtreeSize, res)
+		}
+	}
+	allow := map[string]bool{}
+	for _, h := range strings.Split(*allowHost, ",") {
+		if h = strings.ToLower(strings.TrimSpace(h)); h != "" {
+			allow[h] = true
+		}
 	}
 	cfg.Mode.A, cfg.Mode.B, cfg.Chains = uint32(setA), uint32(setB), setA+setB+setC
 
@@ -424,6 +511,10 @@ func main() {
 			}
 		}
 		t.PostStd = qs.Get("post_std") == "1"
+		if err := t.check(); err != nil {
+			httpErr(w, 400, err.Error())
+			return
+		}
 		if r.phase.Load() != "idle" {
 			httpErr(w, 409, "not idle")
 			return
@@ -436,11 +527,7 @@ func main() {
 	})
 	mux.HandleFunc("POST /sim/stop", func(w http.ResponseWriter, q *http.Request) {
 		if r.phase.Load() == "load" {
-			select {
-			case <-r.abort:
-			default:
-				close(r.abort)
-			}
+			r.stop()
 		}
 		writeJSON(w, 200, map[string]any{"phase": r.phase.Load()})
 	})
@@ -456,7 +543,7 @@ func main() {
 	hist := &history{}
 	go hist.run(s)
 	controlRoutes(mux, s, cfg, hist, *brokers, *listen)
-	srv := &http.Server{Addr: *listen, Handler: sameOrigin(mux), ReadHeaderTimeout: 10 * time.Second}
+	srv := &http.Server{Addr: *listen, Handler: guardControl(mux, allow), ReadHeaderTimeout: 10 * time.Second}
 	if h, _, err := net.SplitHostPort(*listen); err != nil || !(h == "localhost" || net.ParseIP(h).IsLoopback()) {
 		log.Printf("WARNING: listening on %s without any login: everyone who can reach this address can start a load", *listen)
 	}
@@ -474,7 +561,8 @@ func main() {
 		}
 	}
 	for _, set := range []string{"A", "B", "C"} {
-		if s.selectSet(set) == nil {
+		if lo, hi, err := s.setRange(set); err == nil {
+			s.selectSet(lo, hi)
 			break
 		}
 	}
@@ -495,6 +583,9 @@ func main() {
 		}
 	}()
 
+	sig := make(chan os.Signal, 2)
+	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+	ranOut := make(chan struct{}) // closed when the -ramp run of -exit-after-run is complete
 	if *ramp != "" {
 		steps, err := parseRamp(*ramp)
 		if err != nil {
@@ -504,24 +595,41 @@ func main() {
 			log.Fatal(err)
 		}
 		if *exitAfter {
-			time.Sleep(time.Second)
-			for r.phase.Load() != "idle" {
-				time.Sleep(200 * time.Millisecond)
-			}
-			return
+			go func() {
+				time.Sleep(time.Second)
+				for r.phase.Load() != "idle" {
+					time.Sleep(200 * time.Millisecond)
+				}
+				close(ranOut)
+			}()
 		}
 	}
-	sig := make(chan os.Signal, 2)
-	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
-	<-sig
-	log.Printf("signal: stopping")
-	if r.phase.Load() == "load" {
-		close(r.abort)
+	select {
+	case <-ranOut:
+	case <-sig:
+		log.Printf("signal: ending the load, closing the open block and saving the state; a second signal exits at once without that")
+		go func() {
+			<-sig
+			log.Printf("second signal: exiting at once; the state file does not have the run in progress")
+			os.Exit(1)
+		}()
+		if r.phase.Load() == "load" {
+			r.stop()
+		}
+		for r.phase.Load() != "idle" {
+			time.Sleep(200 * time.Millisecond)
+		}
+		if err := saveState(s); err != nil {
+			log.Printf("state save failed: %v", err)
+		}
 	}
-	for r.phase.Load() != "idle" {
-		time.Sleep(200 * time.Millisecond)
-	}
-	if err := saveState(s); err != nil {
-		log.Printf("state save failed: %v", err)
+	// a -ramp run that did not run to its end is a failure for the script that started it
+	if ri := r.run.Load(); *ramp != "" && *exitAfter && ri != nil && ri.Aborted {
+		why := ri.Note
+		if why == "" {
+			why = "the load was stopped"
+		}
+		log.Printf("exit code 1: %s", why)
+		os.Exit(1)
 	}
 }

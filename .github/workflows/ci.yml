@@ -1,0 +1,26 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      - name: Format and vet
+        run: make fmt vet
+      - name: Unit tests and golden checks, with the race detector
+        run: go test -race -count=1 ./...
+      - name: Build
+        run: make build
+      # A short load on 127.0.0.1 with every transaction and block verified. `make usedup-test` is left to a
+      # developer's machine: it needs 50,000 tx/s for a minute, more than a shared runner reliably gives.
+      - name: End to end
+        run: TPS=10000 SECS=15 ./scripts/selftest.sh ./tnsim

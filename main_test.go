@@ -1,6 +1,15 @@
 package main
 
-import "testing"
+import (
+	"bytes"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
 
 // TestGolden runs the checks of `tnsim golden` against the captures from a real Teranode v0.16.1 in
 // testdata/golden: the file readers and writers must reproduce the node's files byte for byte.
@@ -15,9 +24,161 @@ func TestParseRamp(t *testing.T) {
 	if err != nil || len(steps) != 3 || steps[1].tps != 150000 || steps[2].secs != 60 {
 		t.Fatalf("good ramp: %v %v", steps, err)
 	}
-	for _, bad := range []string{"", "100000", "x:10", "100:0", "-5:10"} {
+	if _, err := parseRamp("0:5"); err != nil {
+		t.Errorf("a pause step was refused: %v", err)
+	}
+	for _, bad := range []string{"", "100000", "x:10", "100:0", "-5:10", "NaN:10", "100:NaN", "inf:10", "+Inf:10",
+		"100:inf", "1e12:10", "100:1e12"} {
 		if _, err := parseRamp(bad); err == nil {
 			t.Errorf("ramp %q was accepted", bad)
 		}
+	}
+}
+
+func TestTunablesCheck(t *testing.T) {
+	ok := Tunables{PersistBase: 3 * time.Second, DipSecs: 18, DipFrac: 0.28, SlowSecs: 20, SlowMin: time.Second, SlowMax: 2 * time.Second}
+	if err := ok.check(); err != nil {
+		t.Fatalf("good settings refused: %v", err)
+	}
+	for name, f := range map[string]func(*Tunables){
+		"dip_frac NaN":      func(c *Tunables) { c.DipFrac = math.NaN() },
+		"dip_frac above 1":  func(c *Tunables) { c.DipFrac = 1.5 },
+		"dip_secs infinite": func(c *Tunables) { c.DipSecs = math.Inf(1) },
+		"slow_secs below 0": func(c *Tunables) { c.SlowSecs = -1 },
+		"persist_base < 0":  func(c *Tunables) { c.PersistBase = -time.Second },
+	} {
+		c := ok
+		f(&c)
+		if c.check() == nil {
+			t.Errorf("%s was accepted", name)
+		}
+	}
+}
+
+// The reserves of the smallest generator thread's share must cover three top-ups, whatever the set's size.
+func TestReserveFor(t *testing.T) {
+	if got := reserveFor(64000, 28, 32768); got != minReserveTxs*chainFee {
+		t.Errorf("default set: reserve %d, want the minimum %d", got, minReserveTxs*chainFee)
+	}
+	for _, c := range []struct{ n, workers, subtree int }{{2, 2, 32768}, {100, 28, 32768}, {3, 2, 1024}, {64000, 28, 32768}, {28, 28, 1 << 20}, {5, 1, 2}} {
+		txs := int(reserveFor(c.n, c.workers, c.subtree) / chainFee)
+		share, perThread := c.n/c.workers, (c.subtree+c.workers-1)/c.workers
+		if txs < minReserveTxs || share*txs < 3*perThread {
+			t.Errorf("%d chains, %d threads, subtrees of %d: a reserve of %d transactions does not cover three top-ups of %d on %d chains",
+				c.n, c.workers, c.subtree, txs, perThread, share)
+		}
+	}
+}
+
+func TestHostAllowed(t *testing.T) {
+	allow := map[string]bool{"sim.internal": true}
+	for host, want := range map[string]bool{
+		"127.0.0.1:8090": true, "127.0.0.1": true, "[::1]:8090": true, "localhost:8090": true, "LOCALHOST": true,
+		"10.20.30.40:8090": true, "sim.internal:8090": true, "SIM.internal": true,
+		"evil.example:8090": false, "evil.example": false, "": false, "127.0.0.1.evil.example:8090": false,
+	} {
+		if got := hostAllowed(host, allow); got != want {
+			t.Errorf("host %q: allowed %v, want %v", host, got, want)
+		}
+	}
+}
+
+// Control requests are refused from another site's page, also when it has made its own name resolve to the simulator.
+func TestGuardControl(t *testing.T) {
+	h := guardControl(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) }), nil)
+	for _, c := range []struct {
+		name, method, path, host, origin string
+		want                             int
+	}{
+		{"script without an Origin", "POST", "/sim/run", "127.0.0.1:8090", "", 204},
+		{"the control page itself", "POST", "/sim/run", "127.0.0.1:8090", "http://127.0.0.1:8090", 204},
+		{"another site's page", "POST", "/sim/run", "127.0.0.1:8090", "http://evil.example", 403},
+		{"DNS rebinding: Origin and Host agree", "POST", "/sim/run", "evil.example:8090", "http://evil.example:8090", 403},
+		{"a host name without an Origin", "POST", "/sim/stop", "evil.example:8090", "", 403},
+		{"reading is not guarded", "GET", "/sim/phase", "evil.example:8090", "", 204},
+		{"the asset API is not guarded", "POST", "/api/v1/subtree/00/txs", "sim.example:8090", "http://other.example", 204},
+	} {
+		r := httptest.NewRequest(c.method, "http://"+c.host+c.path, nil)
+		r.Host = c.host
+		if c.origin != "" {
+			r.Header.Set("Origin", c.origin)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != c.want {
+			t.Errorf("%s: HTTP %d, want %d", c.name, w.Code, c.want)
+		}
+	}
+}
+
+func TestMerkleRoot(t *testing.T) {
+	leaf := func(b byte) []byte { return bytes.Repeat([]byte{b}, 32) }
+	pair := func(a, b []byte) []byte { h := dsha(append(append([]byte(nil), a...), b...)); return h[:] }
+	a, b, c := leaf(1), leaf(2), leaf(3)
+	if got := merkleRoot(a); !bytes.Equal(got[:], a) {
+		t.Errorf("one leaf: the root must be the leaf")
+	}
+	if got := merkleRoot(append(append([]byte(nil), a...), b...)); !bytes.Equal(got[:], pair(a, b)) {
+		t.Errorf("two leaves")
+	}
+	three := append(append(append([]byte(nil), a...), b...), c...)
+	if got := merkleRoot(three); !bytes.Equal(got[:], pair(pair(a, b), pair(c, c))) {
+		t.Errorf("three leaves: the last node of an odd level must be paired with itself")
+	}
+}
+
+// The parsers read what a node sends and what an archive holds: cut-short or absurd input must be refused, not crash.
+func TestParsersMalformed(t *testing.T) {
+	rd := func(name string) []byte {
+		b, err := os.ReadFile(filepath.Join("testdata", "golden", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	// a length field of 2^64-1 where the unlocking script, an output script and the previous script would start
+	std := rd("txs4.bin")
+	ef := rd("tx1.bin")
+	huge := []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
+	if l := txLen(append(append([]byte(nil), std[:41]...), huge...)); l != 0 {
+		t.Errorf("txLen accepted a transaction with an absurd length field (%d)", l)
+	}
+	for _, in := range [][]byte{
+		append(append([]byte(nil), std[:41]...), huge...),
+		append(append([]byte(nil), ef[:47]...), huge...),
+		append(append(append([]byte(nil), ef[:10]...), 0xfe, 0xff, 0xff, 0xff, 0xff), ef[11:]...), // 4 billion inputs
+	} {
+		if _, used := efToStd(in, nil); used != 0 {
+			t.Errorf("efToStd accepted a transaction with an absurd length field (%d)", used)
+		}
+	}
+	for n := 0; n < len(ef); n++ { // every cut of a real transaction
+		if l := txLen(std[:min(n, len(std))]); l > n {
+			t.Fatalf("txLen read %d bytes of %d", l, n)
+		}
+		if _, used := efToStd(ef[:n], nil); used != 0 {
+			t.Fatalf("efToStd accepted a transaction cut at %d of %d bytes", n, len(ef))
+		}
+	}
+	blk := rd("259.block")
+	for n := 0; n < len(blk); n++ {
+		if _, err := parseBlockFile(blk[:n]); err == nil {
+			t.Fatalf("parseBlockFile accepted a file cut at %d of %d bytes", n, len(blk))
+		}
+	}
+	st := rd("st259.subtree")
+	for _, n := range []int{0, 8, 63, 64, 71, 72, 100, len(st) - 1} {
+		if _, _, _, _, _, _, err := parseSubtreeFile(st[:n]); err == nil {
+			t.Errorf("parseSubtreeFile accepted a file cut at %d of %d bytes", n, len(st))
+		}
+	}
+	bad := append([]byte(nil), st[:72]...)
+	copy(bad[56:], huge[:8]) // node count 2^64-1
+	if _, _, _, _, _, _, err := parseSubtreeFile(bad); err == nil {
+		t.Errorf("parseSubtreeFile accepted an absurd node count")
+	}
+	sd := rd("st259.subtreeData")
+	if _, _, err := subtreeDataTxids(sd[:len(sd)-1]); err == nil {
+		t.Errorf("subtreeDataTxids accepted a file cut short")
 	}
 }

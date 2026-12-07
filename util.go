@@ -151,7 +151,7 @@ func txLen(b []byte) int {
 			return 0
 		}
 		sl, k := readVarInt(b[p:])
-		if k == 0 {
+		if k == 0 || sl > uint64(len(b)) { // the bound also keeps the sum below from overflowing
 			return 0
 		}
 		p += k + int(sl) + 4
@@ -170,7 +170,7 @@ func txLen(b []byte) int {
 			return 0
 		}
 		sl, k := readVarInt(b[p:])
-		if k == 0 {
+		if k == 0 || sl > uint64(len(b)) {
 			return 0
 		}
 		p += k + int(sl)
@@ -226,14 +226,17 @@ func efToStd(b []byte, scratch []byte) (std []byte, used int) {
 			return nil, 0
 		}
 		sl, k := readVarInt(b[p+36:])
+		if k == 0 || sl > uint64(len(b)) {
+			return nil, 0
+		}
 		e := p + 36 + k + int(sl) + 4
-		if k == 0 || e+8 > len(b) {
+		if e+8 > len(b) {
 			return nil, 0
 		}
 		std = append(std, b[p:e]...)
 		p = e + 8
 		pl, k := readVarInt(b[p:])
-		if k == 0 || p+k+int(pl) > len(b) {
+		if k == 0 || pl > uint64(len(b)) || p+k+int(pl) > len(b) {
 			return nil, 0
 		}
 		p += k + int(pl)
@@ -249,7 +252,7 @@ func efToStd(b []byte, scratch []byte) (std []byte, used int) {
 			return nil, 0
 		}
 		sl, k := readVarInt(b[p+8:])
-		if k == 0 || p+8+k+int(sl) > len(b) {
+		if k == 0 || sl > uint64(len(b)) || p+8+k+int(sl) > len(b) {
 			return nil, 0
 		}
 		p += 8 + k + int(sl)

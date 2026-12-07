@@ -14,7 +14,8 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=${VERSION}"
 FROM scratch
 COPY --from=build /tnsim /tnsim
 EXPOSE 8090
-ENTRYPOINT ["/tnsim"]
 # Inside a container the simulator listens on all of the container's interfaces; which host address reaches it is
-# decided by the port mapping (-p 127.0.0.1:8090:8090). Arguments given to `docker run` replace this default.
-CMD ["-listen", "0.0.0.0:8090"]
+# decided by the port mapping (-p 127.0.0.1:8090:8090). It is an environment setting, not a default argument, so
+# that arguments given to `docker run` do not undo it; -listen still overrides it.
+ENV TNSIM_LISTEN=0.0.0.0:8090
+ENTRYPOINT ["/tnsim"]

@@ -27,14 +27,18 @@ func parseBlockFile(b []byte) (*parsedBlock, error) {
 	}
 	p := &parsedBlock{}
 	copy(p.header[:], b[8:88])
-	o := 88
+	o, short := 88, false
 	rd := func() uint64 {
 		v, k := readVarInt(b[o:])
+		short = short || k == 0
 		o += k
 		return v
 	}
 	p.txCount, p.size = rd(), rd()
 	n := rd()
+	if short || n > uint64(len(b)-o)/32 {
+		return nil, fmt.Errorf("block file is cut short")
+	}
 	for i := uint64(0); i < n; i++ {
 		var h Hash
 		copy(h[:], b[o:o+32])
@@ -48,9 +52,11 @@ func parseBlockFile(b []byte) (*parsedBlock, error) {
 	p.coinbase = b[o : o+l]
 	o += l
 	p.height = rd()
-	if bump := rd(); bump != 0 {
-		o += int(bump)
+	bump := rd()
+	if short || bump > uint64(len(b)-o) {
+		return nil, fmt.Errorf("block file is cut short")
 	}
+	o += int(bump)
 	if o != len(b) {
 		return nil, fmt.Errorf("%d trailing bytes", len(b)-o)
 	}
@@ -66,7 +72,7 @@ func parseSubtreeFile(b []byte) (root Hash, fees, size uint64, ids []byte, nfee,
 	copy(root[:], b[8:40])
 	fees, size = binary.LittleEndian.Uint64(b[40:]), binary.LittleEndian.Uint64(b[48:])
 	n := int(binary.LittleEndian.Uint64(b[56:]))
-	if len(b) != 64+n*48+8 {
+	if n < 0 || n > len(b)/48 || len(b) != 64+n*48+8 {
 		err = fmt.Errorf("length %d does not fit %d nodes", len(b), n)
 		return
 	}
