@@ -1,0 +1,64 @@
+# tnsim with its own Kafka broker (Redpanda): everything an indexer reads from a Teranode, on one machine.
+#
+#   docker compose -f deploy/docker-compose.yml up -d --build
+#   curl -X POST 'http://127.0.0.1:8090/sim/run?ramp=50000:120&set=A'      # 50,000 tx/s for two minutes
+#   curl http://127.0.0.1:8090/sim/phase
+#
+# What the indexer under test is pointed at:
+#   asset API + websocket   http://<BIND_ADDR>:8090
+#   Kafka (topic txmeta)    <ADVERTISE_HOST>:9094      (plaintext, no authentication)
+#   archive                 ${ARCHIVE_DIR}             (share it read-only with the indexer's host, e.g. over NFS)
+#
+# By default the ports are bound to 127.0.0.1. To test an indexer on another host set BIND_ADDR and ADVERTISE_HOST
+# to this machine's address on a PRIVATE network and restrict both ports to the indexer's host with a firewall:
+# neither port has any authentication, and the feed is a synthetic regtest chain that must never reach a real network.
+#
+# Settings (environment or a .env file beside this one):
+#   BIND_ADDR=127.0.0.1  ADVERTISE_HOST=127.0.0.1  ARCHIVE_DIR=./data/teranode  STATE_DIR=./data/tnsim
+#   KAFKA_SMP=2  KAFKA_MEM=4G  TNSIM_GOGC=200
+#   TNSIM_ARGS="-chains-a 64000 -chains-b 640000 -chains-c 640000"       (see the README for all flags)
+name: tnsim-demo
+services:
+  kafka:
+    image: redpandadata/redpanda:latest
+    restart: "no"
+    command:
+      - redpanda
+      - start
+      - --smp
+      - "${KAFKA_SMP:-2}"
+      - --memory
+      - "${KAFKA_MEM:-4G}"
+      - --reserve-memory
+      - 0M
+      - --node-id
+      - "0"
+      - --kafka-addr
+      - PLAINTEXT://0.0.0.0:9092,EXTERNAL://0.0.0.0:9094
+      - --advertise-kafka-addr
+      - PLAINTEXT://kafka:9092,EXTERNAL://${ADVERTISE_HOST:-127.0.0.1}:9094
+    ports:
+      - "${BIND_ADDR:-127.0.0.1}:9094:9094"
+    volumes:
+      - redpanda:/var/lib/redpanda/data
+  tnsim:
+    build:
+      context: ..
+      args:
+        GO_IMAGE: ${GO_IMAGE:-golang:1.24}
+    image: tnsim:local
+    restart: "no"
+    depends_on: [kafka]
+    stop_grace_period: 180s
+    environment:
+      GOGC: "${TNSIM_GOGC:-200}"
+    command: -listen 0.0.0.0:8090 -kafka kafka:9092 -data /data/teranode -state /data/tnsim/state ${TNSIM_ARGS:-}
+    ports:
+      - "${BIND_ADDR:-127.0.0.1}:8090:8090"
+    volumes:
+      - ${ARCHIVE_DIR:-./data/teranode}:/data/teranode
+      - ${STATE_DIR:-./data/tnsim}:/data/tnsim
+    ulimits:
+      nofile: { soft: 1048576, hard: 1048576 }
+volumes:
+  redpanda: {}

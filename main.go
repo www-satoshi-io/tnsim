@@ -26,6 +26,19 @@ import (
 	"time"
 )
 
+// version is set at build time: -ldflags "-X main.version=<git describe>".
+var version = "dev"
+
+const usageHead = `tnsim %s — a simulated Teranode feed for indexer load tests
+
+  tnsim [flags]                 run the simulator (asset HTTP + websocket, txmeta Kafka topic, archive files)
+  tnsim probe [flags]           stand-in for an indexer's intake: reads a node's feed and verifies every transaction
+  tnsim golden <dir>            check the file readers and writers against captures from a real Teranode
+  tnsim version
+
+Flags of the simulator:
+`
+
 type rampStep struct {
 	tps  float64
 	secs float64
@@ -258,7 +271,14 @@ func main() {
 			os.Exit(goldenMain(os.Args[2:]))
 		case "probe":
 			os.Exit(probeMain(os.Args[2:]))
+		case "version", "-version", "--version":
+			fmt.Printf("tnsim %s (%s)\n", version, runtime.Version())
+			return
 		}
+	}
+	flag.Usage = func() {
+		fmt.Fprintf(flag.CommandLine.Output(), usageHead, version)
+		flag.PrintDefaults()
 	}
 	var cfg Config
 	var tun Tunables
@@ -404,7 +424,7 @@ func main() {
 	}
 	s.StartWorkers()
 	r.phase.Store("idle")
-	log.Printf("tnsim ready on %s: %s; %d chains, %d workers, subtrees of %d", *listen, s, len(s.chains), cfg.Workers, cfg.SubtreeSize)
+	log.Printf("tnsim %s ready on %s: %s; %d chains, %d workers, subtrees of %d", version, *listen, s, len(s.chains), cfg.Workers, cfg.SubtreeSize)
 
 	go func() { // one line per 10 s while something moves
 		var lastG, lastP uint64

@@ -1,0 +1,189 @@
+# tnsim — a simulated Teranode transaction feed
+
+`tnsim` produces what an indexer reads from a [Teranode](https://github.com/bsv-blockchain/teranode) v0.16.1, for a
+synthetic regtest chain, at a transaction rate you choose. It was written to load-test an Electrum indexer
+beyond what a real test node could deliver, and has been verified on its own to 1,000,000 transactions per second.
+
+It is one static Go binary. It skips everything a node does that an indexer never sees: validation, the UTXO store and
+block assembly.
+
+**What it produces**
+
+| Interface | As on a Teranode v0.16.1 |
+|---|---|
+| Kafka topic `txmeta` | the validator's ADD records (v1 batches of up to 1,024, key = first txid) |
+| Websocket `/connection/websocket` | Centrifuge channels `subtree` and `block` (same library and channel layout as the asset server) |
+| Asset HTTP API `/api/v1/…` | `bestblockheader[/json]`, `service/heights`, `header/:hash[/json]`, `headers_from_common_ancestor/:hash[/json]`, `blockstats`, `subtree/:hash`, `POST subtree/:hash/txs`, `tx/:hash`, `block/:hash`, `subtree_data/:hash`; also `/v1/policy`, `/health`, `/alive` |
+| Archive files | the block persister's `blockstore/<last 2 hex>/<hash>.block` (+ `.sha256`) and `subtreestore/<first 2 hex>/<hash>.subtree` / `.subtreeData` |
+
+**What it is not.** It is not a node. The transactions are well-formed and chained (real txids, real previous outputs),
+but their unlocking scripts are filler: an indexer that executes no scripts cannot tell them from signed ones, and any
+real node rejects them. The chain is regtest. Neither port has authentication. Run it on a private network only.
+
+## Quick start
+
+Build (Go 1.24 or newer) and check:
+
+```sh
+make build        # ./tnsim
+make test         # golden checks against captures from a real Teranode, unit tests
+make selftest     # a short load on 127.0.0.1, every transaction and block verified
+```
+
+Run a simulator without Kafka and send it a load:
+
+```sh
+./tnsim -listen 127.0.0.1:8090 -data /tmp/tnsim/archive -state /tmp/tnsim/state
+curl -X POST 'http://127.0.0.1:8090/sim/run?ramp=50000:60&set=A'     # 50,000 tx/s for 60 s
+curl http://127.0.0.1:8090/sim/phase                                 # counters; "phase": "idle" when done
+```
+
+With its own Kafka broker, in containers (needs only Docker):
+
+```sh
+docker compose -f deploy/docker-compose.yml up -d --build
+curl -X POST 'http://127.0.0.1:8090/sim/run?ramp=100000:240,200000:240,300000:240&set=B'
+```
+
+The comments in `deploy/docker-compose.yml` say what to point the indexer at and how to open the ports to another host.
+
+## A run
+
+A run is a ramp: a list of `<tx/s>:<seconds>` steps. During the run a block is cut every block interval (60 s by
+default); after the last step the simulator closes the open block, waits until the archive is complete, saves its state
+and returns to `idle`. Start a run with `POST /sim/run` or with `-ramp` on the command line.
+
+Three workloads are available as chain sets, chosen per run with `set`:
+
+| Set | Flag | Shape |
+|---|---|---|
+| A | `-chains-a` (default 64,000) | all chains pay to `-addresses-a` addresses (default 2): two very busy addresses, the shape of a transaction blaster |
+| B | `-chains-b` (default 0) | one address per chain |
+| C | `-chains-c` (default 0) | a new address for every transaction |
+
+Every transaction has one input and one P2PKH output, is 192 bytes long and pays a fee of 22 satoshis; each spends the
+previous transaction of its chain. The number of chains in use follows the rate: `-chains-per-ktps` chains per 1,000 tx/s
+(default 640), bounded by the set. All chains are funded once, in blocks 1 and 2 of a new chain.
+
+## Control API
+
+All on the asset port.
+
+| Route | Purpose |
+|---|---|
+| `POST /sim/run?ramp=…` | start a run; 409 while another is in progress |
+| `POST /sim/stop` | end the load now: the open block is closed and the simulator goes idle |
+| `GET /sim/phase` | the counters below plus `phase`: `start`, `idle`, `load` or `flush` |
+| `GET /sim/stats` | the counters without the phase |
+| `POST /sim/rate?tps=N` | set the rate directly, outside a run |
+| `POST /sim/cut` | cut a block now |
+| `GET /sim/tx/:hash/hex` | a transaction still held in memory, as hex |
+
+Parameters of `/sim/run`:
+
+| Parameter | Meaning | Default |
+|---|---|---|
+| `ramp` | `<tx/s>:<seconds>[,…]` | required |
+| `set` | `A`, `B` or `C` | `A` |
+| `interval` | block interval, at least `1s` | `-block-interval` |
+| `persist_base`, `persist_per_mtx` | the archive becomes visible (`block_persister_height` rises) this long after a block's header: fixed part plus a part per million transactions | `3s`, `700ms` |
+| `dip_secs`, `dip_frac` | after each block the feed runs at `dip_frac` of the rate for `dip_secs` seconds | off, `0.28` |
+| `slow_secs`, `slow_min`, `slow_max` | after each block `POST subtree/:hash/txs` answers take `slow_min`…`slow_max` for `slow_secs` seconds | off, `600ms`, `1500ms` |
+| `post_std=1` | `POST subtree/:hash/txs` always answers standard format | off |
+
+A setting given on one run stays in force for later runs until it is given again; `post_std` applies to its own run only.
+
+Counters (`/sim/phase`): `rate_target`, `active_chains`, `generated`, `subtrees`, `blocks`, `height`, `persisted`,
+`behind` (times a generator fell more than a second behind its schedule and dropped the gap), `topups` (block cuts
+that had to complete the subtree in progress with extra transactions), `kafka_records`,
+`kafka_errors`, `post_requests`, `post_txs`, `post_missing`, `post_seconds`, `get_tx`, `get_tx_missing`,
+`get_subtree`, `polls`, `bytes_out`, `queue_in`, `queue_index`, `uptime_s`. While something moves, the log has one
+line every 10 seconds.
+
+## Flags
+
+`tnsim -h` prints the full list. The ones that shape a deployment:
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `-listen` | `0.0.0.0:8090` | asset HTTP and websocket address |
+| `-kafka` | empty = no Kafka | brokers for the `txmeta` topic (created with `-kafka-partitions` 32 and `-kafka-retention-ms` 900000 if missing) |
+| `-data` | empty = no files | archive root |
+| `-state` | empty = not saved | chain state file; with it a restart continues the same chain |
+| `-chains-a`, `-chains-b`, `-chains-c`, `-addresses-a` | 64000, 0, 0, 2 | the chain sets; they are fixed once a chain exists (only set C can grow) |
+| `-chain-value` | 10,000,000 | satoshis per chain at funding |
+| `-subtree-size` | 32768 | leaves per subtree, a power of two |
+| `-block-interval` | `60s` | block interval during a run |
+| `-keep-blocks` | 3 | persisted blocks whose transactions stay in memory |
+| `-workers` | half the CPUs | generator goroutines |
+| `-ramp`, `-set`, `-exit-after-run` | | start one run at once, and optionally exit after it |
+
+## How it models a node, and where it differs
+
+- A block holds whole subtrees; the first carries the coinbase placeholder. A subtree still filling at the cut moves to
+  the next block; if it sits behind complete ones it is given up to a second to fill, then completed with extra
+  transactions. A block smaller than one
+  subtree is a single incomplete subtree, as the node writes it.
+- `.subtree` and `.subtreeData` files are written when a subtree completes, the `.block` file at the block;
+  `block_persister_height` rises after the delay set by `persist_base` and `persist_per_mtx`.
+- `POST subtree/:hash/txs` answers Extended Format while the subtree's block is not persisted and standard format
+  afterwards, as the node does. `GET tx/:hash` answers Extended Format.
+- Transactions are served from memory: the mempool and the last `-keep-blocks` persisted blocks; older ones answer 404.
+- By default the feed is ideal: no dip in the feed and no slow answers after a block. `dip_*` and `slow_*` switch on what
+  was measured on a real node under load (the feed at about 28 % for 15 to 20 seconds, answers of 0.6 to 1.5 seconds).
+- Not produced: the RPC interface, `rejectedtx` records (the topic exists and stays empty), `.subtreeMeta` and `.utxo-*`
+  files, reorganisations. Coinbase amounts are not consensus-valid.
+
+## Checks
+
+- `tnsim golden testdata/golden` (also run by `make test`): the program's readers and writers reproduce a real
+  Teranode v0.16.1's files byte for byte — `.subtree`, `.subtreeData`, `.block`, the merkle rule over subtree roots,
+  the block-size formula, and the answers of `POST subtree/:hash/txs` and `GET tx/:hash`. The captures in
+  `testdata/golden` are from a regtest bench node (block 258 = 184 full subtrees, block 259 = one incomplete subtree).
+- `tnsim probe` is a stand-in for an indexer's intake, for checking a feed end to end without an indexer. It counts
+  the `txmeta` ADDs, follows the websocket, fetches every announced subtree's transactions and re-hashes each body,
+  follows the headers, and verifies each persisted block's merkle root from the archive files. It works against a
+  real node too.
+
+  ```sh
+  tnsim probe -asset http://127.0.0.1:8090 -kafka 127.0.0.1:9094 -archive /path/to/archive -secs 300
+  ```
+
+  It ends with one line, `SUMMARY kafka_adds=… fetched_verified=… subtrees=… blocks=… block_txs=… bad=… errors=…`,
+  and exit code 1 if anything was bad.
+
+## Capacity and cost
+
+Measured on a 56-vCPU virtual machine (AMD EPYC 7573X) with the probe on the same machine and 30-second blocks:
+200,000, 500,000 and 1,000,000 tx/s were delivered and verified in full (Kafka ADDs = fetched = generated, nothing
+bad); the simulator itself used about 2.5 cores at 500,000 tx/s. With an indexer under test it has run ramps to
+300,000 tx/s in all three workloads.
+
+- Disk: the archive grows by about 240 bytes per transaction (192 in `.subtreeData`, 48 in `.subtree`), so about
+  260 GB per hour at 300,000 tx/s. Nothing is pruned.
+- Memory: every transaction of the open block and of the last `-keep-blocks` persisted blocks is held (192 bytes plus
+  index entries each).
+- Redpanda needs room under the kernel's `fs.aio-max-nr`; a second broker on one host can fail at start with
+  "Could not setup Async I/O" until it is raised (`sysctl fs.aio-max-nr=1048576`).
+
+## State and restarts
+
+With `-state` the simulator saves the chain's headers and every chain's tip after funding, after every run and at
+SIGTERM, and a restart continues the same chain. A crash in the middle of a run loses the state of that run: start a
+new chain (empty archive, state and Kafka topic) and give the indexer a fresh database. The chain sets and
+`-chain-value` must be the same at every start of one chain.
+
+## Known limits
+
+- A chain lasts `-chain-value` / 22 transactions (about 454,000 at the default). Nothing checks for a chain running out;
+  size the sets for the load you plan.
+- Blocks hold whole subtrees, so a block cut that finds a subtree still filling after a second completes it with extra
+  transactions. Below about one subtree per second the delivered rate is therefore above the target (20,000 tx/s asked
+  with 5-second blocks gave 21,300; 100,000 asked gave 100,064). `generated` is the truth; a smaller `-subtree-size`
+  narrows the gap.
+- One chain per archive and state file, no reorganisations, no authentication.
+
+## Status
+
+Built for one bench and used there for two days; the interfaces cover what one indexer reads. No license has been
+chosen yet.
