@@ -1,4 +1,4 @@
-module tnsim
+module github.com/www-satoshi-io/tnsim
 
 go 1.24.0
 

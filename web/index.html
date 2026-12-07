@@ -330,6 +330,7 @@ function progress() {
   } else if (r.ended) {
     box.append(el("div", { className: "lbl", textContent: "Last run: set " + r.set + ", " + n + (n === 1 ? " step, " : " steps, ") + fmt(r.txs) + " transactions in " + r.load_secs.toFixed(1) + " s (" +
       fmt(r.txs / Math.max(r.load_secs, 0.001)) + " tx/s average)" + (r.aborted ? ", stopped early" : "") + ", ended " + r.ended.substr(11, 8) + " UTC" }));
+    if (r.note) box.append(el("div", { className: "msg err", textContent: "Note: " + r.note + "." }));
   }
 }
 

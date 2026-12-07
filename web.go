@@ -29,6 +29,7 @@ type runInfo struct {
 	Aborted     bool      `json:"aborted"`
 	Txs         uint64    `json:"txs"`       // set when the load has ended
 	LoadSecs    float64   `json:"load_secs"` // set when the load has ended
+	Note        string    `json:"note,omitempty"`
 }
 
 type runStep struct {

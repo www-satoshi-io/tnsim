@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -93,6 +94,16 @@ func (r *runner) start(steps []rampStep, interval time.Duration, set string, tun
 		r.mu.Unlock()
 		return err
 	}
+	if n := r.s.lowChains(); n > 0 {
+		r.mu.Unlock()
+		name := set
+		if name == "" {
+			name = "A"
+		}
+		return fmt.Errorf("set %s is used up: %d of its chains have less than %d satoshis left (each got %d at funding and pays %d per transaction); use another set or start a new chain",
+			name, n, lowReserve, r.s.cfg.ChainValue, chainFee)
+	}
+	r.s.lowChain.Store(0)
 	r.s.tun.Store(tun)
 	log.Printf("run: set %q, block interval %s, %+v", set, interval, *tun)
 	r.abort = make(chan struct{})
@@ -130,12 +141,28 @@ func (r *runner) start(steps []rampStep, interval time.Duration, set string, tun
 			log.Printf("ramp step %d/%d: %.0f tx/s for %.0f s", i+1, len(steps), st.tps, st.secs)
 			s.setRate(st.tps)
 			r.updRun(func(c *runInfo) { c.Step, c.StepStarted = i, time.Now().UTC() })
-			select {
-			case <-time.After(time.Duration(st.secs * float64(time.Second))):
-			case <-r.abort:
-				log.Printf("run aborted")
-				r.updRun(func(c *runInfo) { c.Aborted = true })
-				break steps
+			end := time.After(time.Duration(st.secs * float64(time.Second)))
+			watch := time.NewTicker(100 * time.Millisecond)
+		wait:
+			for {
+				select {
+				case <-end:
+					watch.Stop()
+					break wait
+				case <-r.abort:
+					watch.Stop()
+					log.Printf("run aborted")
+					r.updRun(func(c *runInfo) { c.Aborted = true })
+					break steps
+				case <-watch.C:
+					if id := s.lowChain.Load(); id != 0 {
+						watch.Stop()
+						note := fmt.Sprintf("the load was ended because chain %d of the set has less than %d satoshis left: the set is used up", id-1, lowReserve)
+						log.Printf("run: %s", note)
+						r.updRun(func(c *runInfo) { c.Aborted, c.Note = true, note })
+						break steps
+					}
+				}
 			}
 		}
 		s.setRate(0)
@@ -302,8 +329,8 @@ func main() {
 	var cfg Config
 	var tun Tunables
 	var setA, setB, setC int
-	listen := flag.String("listen", "0.0.0.0:8090", "asset HTTP + websocket address")
-	brokers := flag.String("kafka", "", "Kafka brokers for the txmeta topic (empty: no Kafka)")
+	listen := flag.String("listen", "127.0.0.1:8090", "asset HTTP, websocket and control page address; it has no login, so open it only to a private network")
+	brokers := flag.String("kafka", "", "Kafka brokers for the txmeta topic (empty: no Kafka); a broker of its own, NEVER one a real node uses")
 	topic := flag.String("kafka-topic", "txmeta", "txmeta topic")
 	parts := flag.Int("kafka-partitions", 32, "partitions when the topic is created")
 	retention := flag.String("kafka-retention-ms", "900000", "retention.ms when the topic is created")
@@ -430,6 +457,9 @@ func main() {
 	go hist.run(s)
 	controlRoutes(mux, s, cfg, hist, *brokers, *listen)
 	srv := &http.Server{Addr: *listen, Handler: sameOrigin(mux), ReadHeaderTimeout: 10 * time.Second}
+	if h, _, err := net.SplitHostPort(*listen); err != nil || !(h == "localhost" || net.ParseIP(h).IsLoopback()) {
+		log.Printf("WARNING: listening on %s without any login: everyone who can reach this address can start a load", *listen)
+	}
 	go func() { log.Fatalf("http: %v", srv.ListenAndServe()) }()
 
 	s.Run()

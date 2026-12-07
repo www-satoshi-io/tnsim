@@ -174,6 +174,7 @@ type Sim struct {
 	setHi   atomic.Int64
 	tun     atomic.Pointer[Tunables]
 	stopGen atomic.Bool
+	lowChain atomic.Int64 // id+1 of a chain found below lowReserve during a run (0: none)
 
 	kafka Publisher
 	ws    Announcer
@@ -215,6 +216,20 @@ func NewSim(cfg Config) *Sim {
 	s.byBlock[g.Hash] = 0
 	s.tip.Store(&s.blocks[0])
 	return s
+}
+
+// lowReserve is the value below which a chain counts as used up: a run ends when one of its chains gets there, and
+// no run starts on a set that has such a chain. The margin covers what is still generated while a run winds down.
+const lowReserve = chainFee * 4096
+
+// lowChains counts the chains of the selected set that are below lowReserve. Call it while no run is in progress.
+func (s *Sim) lowChains() (n int) {
+	for i := s.setLo.Load(); i < s.setHi.Load(); i++ {
+		if s.chains[i].value < lowReserve {
+			n++
+		}
+	}
+	return n
 }
 
 // selectSet picks the chain set of the next run: "A", "B" or "C".
@@ -888,9 +903,12 @@ func (s *Sim) worker(w int) {
 	rng := wyrand(uint64(w+1)*0x9e3779b97f4a7c15 + uint64(time.Now().UnixNano()))
 	W := s.cfg.Workers
 	lo, hi := 0, 0
-	cursor := 0
+	cursor, fillCursor := 0, 0
 	next := time.Now()
-	gen := func(n int) {
+	// gen makes n transactions on the worker's active chains. A top-up (spread) goes round all chains of the
+	// worker's share of the set instead, so that the transactions completing a subtree at a block cut do not all
+	// land on the few chains that are active at a low rate.
+	gen := func(n int, spread bool) {
 		for n > 0 {
 			k := n
 			if k > 1024 {
@@ -912,17 +930,48 @@ func (s *Sim) worker(w int) {
 			if act > hi-lo {
 				act = hi - lo
 			}
-			for i := 0; i < k; i++ {
-				if cursor >= act {
-					cursor = 0
+			cur := &cursor
+			if spread {
+				act, cur = hi-lo, &fillCursor
+			}
+			made := 0
+			for ; made < k; made++ {
+				var id uint32
+				var c *chainState
+				for tries := 0; tries < act; tries++ { // the next chain that can still pay a fee
+					if *cur >= act {
+						*cur = 0
+					}
+					id = uint32(lo + *cur)
+					*cur++
+					if s.chains[id].value > chainFee {
+						c = &s.chains[id]
+						break
+					}
 				}
-				id := uint32(lo + cursor)
-				c := &s.chains[id]
-				cursor++
+				if c == nil {
+					break
+				}
 				parent, vout := c.prev, c.vout
-				h := buildChainTx(b.body[i*chainTxLen:(i+1)*chainTxLen], id, c, s.cfg.Mode, &rng)
-				copy(b.ids[i*32:], h[:])
+				h := buildChainTx(b.body[made*chainTxLen:(made+1)*chainTxLen], id, c, s.cfg.Mode, &rng)
+				copy(b.ids[made*32:], h[:])
 				rec = appendTxMetaEntry(rec, h, chainFee, chainTxLen, parent, vout)
+				if c.value < lowReserve {
+					s.lowChain.CompareAndSwap(0, int64(id)+1)
+				}
+			}
+			if made < k { // every chain in reach is spent
+				if spread {
+					// a subtree cannot be completed, so no further block can be cut: there is nothing to continue
+					log.Fatalf("chains %d..%d have no value left (each got -chain-value at funding and pays %d satoshis per transaction): start a new chain", lo, hi-1, chainFee)
+				}
+				n = 0
+				if made == 0 {
+					s.pool.Put(b)
+					return
+				}
+				b.n, b.ids, b.body = made, b.ids[:made*32], b.body[:made*chainTxLen]
+				binary.LittleEndian.PutUint32(rec, uint32(made))
 			}
 			b.key = append(make([]byte, 0, 32), b.ids[:32]...)
 			b.rec = rec
@@ -943,7 +992,7 @@ func (s *Sim) worker(w int) {
 			idle.Reset(20 * time.Millisecond)
 			select {
 			case n := <-fillC:
-				gen(n)
+				gen(n, true)
 			case <-idle.C:
 			}
 			next = time.Now()
@@ -961,7 +1010,7 @@ func (s *Sim) worker(w int) {
 			idle.Reset(d)
 			select {
 			case n := <-fillC:
-				gen(n)
+				gen(n, true)
 			case <-idle.C:
 			}
 		} else if d < -time.Second {
@@ -970,11 +1019,11 @@ func (s *Sim) worker(w int) {
 		} else {
 			select {
 			case n := <-fillC:
-				gen(n)
+				gen(n, true)
 			default:
 			}
 		}
-		gen(bs)
+		gen(bs, false)
 		next = next.Add(time.Duration(float64(bs) / perW * float64(time.Second)))
 	}
 }

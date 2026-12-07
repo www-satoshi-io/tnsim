@@ -20,9 +20,13 @@ block assembly.
 but their unlocking scripts are filler: an indexer that executes no scripts cannot tell them from signed ones, and any
 real node rejects them. The chain is regtest. Neither port has authentication. Run it on a private network only.
 
+**Give it a Kafka broker of its own.** With `-kafka` it creates the topic `txmeta` if missing and writes its synthetic
+records there. Pointed at a broker that a real Teranode uses, it would feed that node's consumers transactions that do
+not exist. The compose example starts a separate broker for this reason.
+
 ## Quick start
 
-Build (Go 1.24 or newer) and check:
+Build (Go 1.24 or newer) and check, or install with `go install github.com/www-satoshi-io/tnsim@latest`:
 
 ```sh
 make build        # ./tnsim
@@ -33,7 +37,7 @@ make selftest     # a short load on 127.0.0.1, every transaction and block verif
 Run a simulator without Kafka and send it a load:
 
 ```sh
-./tnsim -listen 127.0.0.1:8090 -data /tmp/tnsim/archive -state /tmp/tnsim/state
+./tnsim -data /tmp/tnsim/archive -state /tmp/tnsim/state        # listens on 127.0.0.1:8090
 curl -X POST 'http://127.0.0.1:8090/sim/run?ramp=50000:60&set=A'     # 50,000 tx/s for 60 s
 curl http://127.0.0.1:8090/sim/phase                                 # counters; "phase": "idle" when done
 ```
@@ -49,7 +53,7 @@ The comments in `deploy/docker-compose.yml` say what to point the indexer at and
 
 ## Control page
 
-Open `http://<host>:8090/sim/` in a browser (the root address redirects there). The page is built into the binary and
+Open `http://127.0.0.1:8090/sim/` in a browser (the root address redirects there). The page is built into the binary and
 loads nothing from anywhere else, so it works on a network without internet access.
 
 - **New run**: pick the workload, list the steps, set the block interval and, if wanted, the node behaviour after each
@@ -59,8 +63,9 @@ loads nothing from anywhere else, so it works on a network without internet acce
   of the last 5, 15 or 60 minutes, the progress of the run, and the latest blocks. The simulator keeps one sample per
   second for the last hour, so the chart survives a reload and every viewer sees the same.
 
-The page has no login, like the rest of the port: anyone who can reach it can start a load. Requests to change
-something that a browser sends from a page of another site are refused.
+The page has no login, like the rest of the port: anyone who can reach it can start a load. That is why the simulator
+listens on `127.0.0.1` unless told otherwise; with `-listen <address>:8090` on a private network it logs a warning at
+start. Requests to change something that a browser sends from a page of another site are refused.
 
 ## A run
 
@@ -125,8 +130,8 @@ line every 10 seconds.
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `-listen` | `0.0.0.0:8090` | asset HTTP and websocket address |
-| `-kafka` | empty = no Kafka | brokers for the `txmeta` topic (created with `-kafka-partitions` 32 and `-kafka-retention-ms` 900000 if missing) |
+| `-listen` | `127.0.0.1:8090` | asset HTTP, websocket and control page address (no login: open it only to a private network) |
+| `-kafka` | empty = no Kafka | brokers for the `txmeta` topic (created with `-kafka-partitions` 32 and `-kafka-retention-ms` 900000 if missing); a broker of its own, never one a real node uses |
 | `-data` | empty = no files | archive root |
 | `-state` | empty = not saved | chain state file; with it a restart continues the same chain |
 | `-chains-a`, `-chains-b`, `-chains-c`, `-addresses-a` | 64000, 0, 0, 2 | the chain sets; they are fixed once a chain exists (only set C can grow) |
@@ -194,13 +199,17 @@ new chain (empty archive, state and Kafka topic) and give the indexer a fresh da
 
 ## Known limits
 
-- A chain lasts `-chain-value` / 22 transactions (about 454,000 at the default). Nothing checks for a chain running out;
-  size the sets for the load you plan.
+- A chain lasts `-chain-value` / 22 transactions (about 454,000 at the default). When a chain of the set in use gets
+  down to its last 4,096 transactions the load is ended (the run closes its blocks as usual and says why), and no
+  further run starts on that set: use another set or start a new chain. The chains at the start of a set are used
+  first, so a set counts as used up when those are, even if others have value left.
 - Blocks hold whole subtrees, so a block cut that finds a subtree still filling after a second completes it with extra
   transactions. Below about one subtree per second the delivered rate is therefore above the target (20,000 tx/s asked
   with 5-second blocks gave 21,300; 100,000 asked gave 100,064). `generated` is the truth; a smaller `-subtree-size`
   narrows the gap.
 - One chain per archive and state file, no reorganisations, no authentication.
+- The transactions that complete a subtree at a block cut go round all chains of the set, not only the ones in use at
+  the current rate.
 
 ## Status
 

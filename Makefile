@@ -6,7 +6,7 @@ IMAGE   ?= tnsim:$(VERSION)
 # Builder image of `make image`; any image with Go >= 1.24 works.
 GO_IMAGE ?= golang:1.24
 
-.PHONY: build vet test selftest image clean
+.PHONY: build vet test selftest usedup-test image clean
 
 build:
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o tnsim .
@@ -22,6 +22,10 @@ test:
 # every block verified from the archive files.
 selftest: build
 	./scripts/selftest.sh ./tnsim
+
+# The guard against chains running out of value: a load on a set too small for it must end itself cleanly.
+usedup-test: build
+	./scripts/usedup-test.sh ./tnsim
 
 image:
 	docker build --build-arg GO_IMAGE=$(GO_IMAGE) --build-arg VERSION=$(VERSION) -t $(IMAGE) .

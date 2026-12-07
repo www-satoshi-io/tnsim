@@ -20,7 +20,7 @@
 name: tnsim-demo
 services:
   kafka:
-    image: redpandadata/redpanda:latest
+    image: redpandadata/redpanda:v26.3.1
     restart: "no"
     command:
       - redpanda
