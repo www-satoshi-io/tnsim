@@ -32,7 +32,7 @@ Build (Go 1.24 or newer) and check, or install with `go install github.com/www-s
 make build        # ./tnsim
 make test         # golden checks against captures from a real Teranode, unit tests
 make selftest     # a short load on 127.0.0.1, every transaction and block verified
-make usedup-test  # chains running out of value: the load must end itself cleanly
+make usedup-test  # chains running out of value: worn ones are retired, a load ends itself cleanly
 ```
 
 Run a simulator without Kafka and send it a load:
@@ -122,7 +122,8 @@ A setting given on one run stays in force for later runs until it is given again
 
 Counters (`/sim/phase`): `rate_target`, `active_chains`, `generated`, `subtrees`, `blocks`, `height`, `persisted`,
 `behind` (times a generator fell more than a second behind its schedule and dropped the gap), `topups` (block cuts
-that had to complete the subtree in progress with extra transactions), `kafka_records`,
+that had to complete the subtree in progress with extra transactions), `chains_retired` (chains that got down to
+their reserve and were taken out of use), `kafka_records`,
 `kafka_errors`, `post_requests`, `post_txs`, `post_missing`, `post_seconds`, `get_tx`, `get_tx_missing`,
 `get_subtree`, `polls`, `bytes_out`, `queue_in`, `queue_index`, `uptime_s`. While something moves, the log has one
 line every 10 seconds.
@@ -179,7 +180,8 @@ line every 10 seconds.
 
   It ends with one line, `SUMMARY kafka_adds=… fetched_verified=… subtrees=… blocks=… block_txs=… bad=… errors=…`,
   and exit code 1 if anything was bad. SIGINT or SIGTERM ends it the same way as `-secs`.
-- `make usedup-test` runs a load on chains with too little value and expects the simulator to end it cleanly;
+- `make usedup-test` runs loads on chains with too little value and expects worn chains to be retired and the
+  simulator to end a load cleanly when too few are left;
   `make fmt vet` are the static checks.
 
 ## Capacity and cost
@@ -209,18 +211,20 @@ new chain (empty archive, state and Kafka topic) and give the indexer a fresh da
 
 - A chain lasts `-chain-value` / 22 transactions (about 454,000 at the default). The last part of it is a reserve for
   the transactions that complete a subtree at a block cut: 4,096 transactions, more on a set that has few chains per
-  generator thread (two chains on two threads keep about 49,000 each). A run spends a chain only down to its reserve.
-  When the first chain of the set in use gets there the load is ended (the run closes its blocks as usual and says
-  why), and no further run starts on that set: use another set or start a new chain. The chains at the start of a set
-  are used first, so a set counts as used up when those are, even if others have value left. A `-chain-value` that is
-  not above the reserve is refused at start, and so is a run on a set with fewer chains than generator threads.
+  generator thread (two chains on two threads keep about 49,000 each). A run spends a chain only down to its reserve;
+  the chain is then retired and the next one of the set takes its place (`chains_retired` counts them). The chains at
+  the start of a set are used first, so a set is used from its start to its end. It is used up for a rate when a
+  generator thread has fewer chains left than nine tenths of what that rate asks of it: the load is then ended (the
+  run closes its blocks as usual and says why), and a run whose highest rate would meet that at once is refused. Ask
+  for a lower rate, use another set or start a new chain. A `-chain-value` that is not above the reserve is refused at
+  start, and so is a run on a set with fewer chains than generator threads.
 - Blocks hold whole subtrees, so a block cut that finds a subtree still filling after a second completes it with extra
   transactions. Below about one subtree per second the delivered rate is therefore above the target (20,000 tx/s asked
   with 5-second blocks gave 21,300; 100,000 asked gave 100,064). `generated` is the truth; a smaller `-subtree-size`
   narrows the gap.
 - One chain per archive and state file, no reorganisations, no authentication.
 - The transactions that complete a subtree at a block cut are shared out among the generator threads and go round all
-  chains of the set, not only the ones in use at the current rate.
+  chains of the set that are above their reserve, not only the ones in use at the current rate.
 
 ## Status
 

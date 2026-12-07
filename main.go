@@ -121,8 +121,8 @@ func (r *runner) stop() {
 	}
 }
 
-// waitStep waits out one ramp step. It returns early when the load is stopped (ended true) or when a chain of the
-// set has got down to its reserve (ended true, with a note that says so).
+// waitStep waits out one ramp step. It returns early when the load is stopped (ended true) or when a generator
+// thread has run short of chains (ended true, with a note that says so).
 func (r *runner) waitStep(abort chan struct{}, d time.Duration) (ended bool, note string) {
 	end := time.NewTimer(d)
 	defer end.Stop()
@@ -135,8 +135,9 @@ func (r *runner) waitStep(abort chan struct{}, d time.Duration) (ended bool, not
 		case <-abort:
 			return true, ""
 		case <-watch.C:
-			if id := r.s.lowChain.Load(); id != 0 {
-				return true, fmt.Sprintf("the load was ended because chain %d of the set is down to its reserve of %d satoshis: the set is used up", id-1, r.s.reserve.Load())
+			if sh := r.s.short.Load(); sh != nil {
+				return true, fmt.Sprintf("the load was ended because generator thread %d has %d chains above their reserve of %d satoshis left, fewer than nine tenths of the %d this rate asks of it: the set is used up for this rate",
+					sh.thread, sh.live, r.s.reserve.Load(), sh.need)
 			}
 		}
 	}
@@ -160,9 +161,13 @@ func (r *runner) start(steps []rampStep, interval time.Duration, set string, tun
 	// the set is only selected once it is known to be usable: a refused run changes nothing
 	lo, hi, err := r.s.setRange(set)
 	if err == nil {
-		if n := r.s.lowChains(lo, hi); n > 0 {
-			err = fmt.Errorf("set %s is used up: %d of its chains are down to their reserve of %d satoshis (each got %d at funding and pays %d per transaction); use another set or start a new chain",
-				set, n, reserveFor(int(hi-lo), r.s.cfg.Workers, r.s.cfg.SubtreeSize), r.s.cfg.ChainValue, chainFee)
+		top := 0.0
+		for _, st := range steps {
+			top = max(top, st.tps)
+		}
+		if sh := r.s.shortThread(lo, hi, top); sh != nil {
+			err = fmt.Errorf("set %s is used up for %.0f tx/s: generator thread %d has %d chains above their reserve of %d satoshis left, fewer than nine tenths of the %d this rate asks of it (each chain got %d at funding and pays %d per transaction); ask for a lower rate, use another set or start a new chain",
+				set, top, sh.thread, sh.live, reserveFor(int(hi-lo), r.s.cfg.Workers, r.s.cfg.SubtreeSize), sh.need, r.s.cfg.ChainValue, chainFee)
 		}
 	}
 	if err != nil {
@@ -170,7 +175,8 @@ func (r *runner) start(steps []rampStep, interval time.Duration, set string, tun
 		return err
 	}
 	r.s.selectSet(lo, hi)
-	r.s.lowChain.Store(0)
+	r.s.short.Store(nil)
+	r.s.retLog.Store(false)
 	r.s.tun.Store(tun)
 	log.Printf("run: set %s, block interval %s, %+v", set, interval, *tun)
 	abort := make(chan struct{})

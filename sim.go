@@ -167,21 +167,23 @@ type Sim struct {
 	slowTill atomic.Int64 // unix nanos
 	dipTill  atomic.Int64
 
-	chains   []chainState
-	rate     atomic.Uint64 // float64 bits, tx/s
-	active   atomic.Int64  // active chains of the selected set
-	setLo    atomic.Int64  // selected chain set [setLo, setHi)
-	setHi    atomic.Int64
-	tun      atomic.Pointer[Tunables]
-	stopGen  atomic.Bool
-	reserve  atomic.Uint64 // reserve of the selected set, satoshis per chain (see reserveFor)
-	lowChain atomic.Int64  // id+1 of a chain found below its reserve during a run (0: none)
+	chains  []chainState
+	rate    atomic.Uint64 // float64 bits, tx/s
+	active  atomic.Int64  // active chains of the selected set
+	setLo   atomic.Int64  // selected chain set [setLo, setHi)
+	setHi   atomic.Int64
+	tun     atomic.Pointer[Tunables]
+	stopGen atomic.Bool
+	reserve atomic.Uint64            // reserve of the selected set, satoshis per chain (see reserveFor)
+	short   atomic.Pointer[shortage] // set when a generator thread runs short of chains during a run
+	retLog  atomic.Bool              // the first retired chain of a run has been logged
 
 	kafka Publisher
 	ws    Announcer
 
 	// counters
 	nGen, nSubtrees, nBlocks, nBehind, nTopUp atomic.Uint64
+	nRetired                                  atomic.Uint64
 	nKafkaRec, nKafkaErr                      atomic.Uint64
 	nPostReq, nPostTx, nPostMiss, nGetTx      atomic.Uint64
 	nGetSubtree, nGetTxMiss, nPoll            atomic.Uint64
@@ -228,9 +230,10 @@ const minReserveTxs = 4096
 
 // reserveFor returns the reserve of a set of n chains, in satoshis per chain: the last part of a chain's value, kept
 // for the transactions that complete a subtree at a block cut (a top-up, shared out among the generator threads). A
-// run spends a chain only down to its reserve and ends when the first chain gets there, and no run starts on a set
-// that has a chain below it. The reserves of the smallest thread's share cover three top-ups: the one that may be in
-// progress when the first chain gets to its reserve, and the two that closing the run can still ask for.
+// run spends a chain only down to its reserve; the chain is then retired and the next one of the thread's share takes
+// its place. Top-ups, too, are taken from chains above their reserve while a thread has any; the reserves are used
+// only once it has none, and by then the run is ending (see shortage). The reserves of the smallest thread's share
+// cover three top-ups: one that may be in progress at that moment, and the two that closing the run can still ask for.
 func reserveFor(n, workers, subtreeSize int) uint64 {
 	workers = max(1, workers)
 	share := max(1, n/workers)
@@ -263,16 +266,43 @@ func (s *Sim) setRange(name string) (lo, hi int64, err error) {
 	return lo, hi, nil
 }
 
-// lowChains counts the chains of [lo, hi) that are below the reserve of a set of that size. Call it while nothing
-// is generated.
-func (s *Sim) lowChains(lo, hi int64) (n int) {
-	res := reserveFor(int(hi-lo), s.cfg.Workers, s.cfg.SubtreeSize)
-	for i := lo; i < hi; i++ {
-		if s.chains[i].value < res {
-			n++
-		}
+// shortage says that a generator thread has fewer chains above their reserve than nine tenths of what the rate asks
+// of it. A run ends when that happens, and no run starts on a set where its highest rate would meet it at once: with
+// fewer chains each would carry more transactions per second than asked for, which is a different workload.
+type shortage struct {
+	thread, live, need int
+}
+
+// activeFor returns the number of chains of a set of n that a rate keeps in use.
+func (s *Sim) activeFor(tps float64, n int64) int64 {
+	if s.cfg.ChainsPerKtps > 0 {
+		n = min(n, max(int64(tps/1000*s.cfg.ChainsPerKtps), int64(s.cfg.Workers)))
 	}
 	return n
+}
+
+// enough reports whether live chains are at least nine tenths of need (and at least one).
+func enough(live, need int) bool { return live >= (max(1, need)*9+9)/10 }
+
+// shortThread looks for a generator thread whose share of the set [lo, hi) has too few chains above their reserve
+// for the rate tps. Call it while nothing is generated.
+func (s *Sim) shortThread(lo, hi int64, tps float64) *shortage {
+	w := int64(s.cfg.Workers)
+	res := reserveFor(int(hi-lo), s.cfg.Workers, s.cfg.SubtreeSize)
+	perThread := max(1, s.activeFor(tps, hi-lo)/w)
+	for t := int64(0); t < w; t++ {
+		a, b := lo+(hi-lo)*t/w, lo+(hi-lo)*(t+1)/w
+		live := 0
+		for i := a; i < b; i++ {
+			if s.chains[i].value >= res {
+				live++
+			}
+		}
+		if need := int(min(perThread, b-a)); !enough(live, need) {
+			return &shortage{int(t), live, need}
+		}
+	}
+	return nil
 }
 
 // selectSet makes [lo, hi) the chain set that is generated on. Call it while nothing is generated.
@@ -284,17 +314,7 @@ func (s *Sim) selectSet(lo, hi int64) {
 
 func (s *Sim) setRate(tps float64) {
 	s.rate.Store(math.Float64bits(tps))
-	act := s.setHi.Load() - s.setLo.Load()
-	if s.cfg.ChainsPerKtps > 0 {
-		a := int64(tps / 1000 * s.cfg.ChainsPerKtps)
-		if a < int64(s.cfg.Workers) {
-			a = int64(s.cfg.Workers)
-		}
-		if a < act {
-			act = a
-		}
-	}
-	s.active.Store(act)
+	s.active.Store(s.activeFor(tps, s.setHi.Load()-s.setLo.Load()))
 }
 
 // targetRate is the rate asked for, before any post-block dip.
@@ -946,12 +966,45 @@ func (s *Sim) fund(from, to int) {
 func (s *Sim) worker(w int) {
 	rng := wyrand(uint64(w+1)*0x9e3779b97f4a7c15 + uint64(time.Now().UnixNano()))
 	W := s.cfg.Workers
-	lo, hi := 0, 0
-	cursor, fillCursor := 0, 0
+	var (
+		lo, hi   int      // the worker's share of the selected set
+		res      uint64   // the reserve of the set's chains
+		synced   bool     // lo, hi, res and live belong to the selected set
+		live     []uint32 // the chains of the share that are above their reserve, in order; the first ones are in use
+		cursor   int      // the next chain of the ones in use, live[:act]
+		fillNext int      // the next chain of a top-up, over all of live
+		resNext  int      // the next chain of a top-up from the reserves, over the whole share
+	)
 	next := time.Now()
-	// gen makes n transactions on the worker's active chains, each spent only down to its reserve. A top-up (spread)
-	// goes round all chains of the worker's share of the set instead, so that the transactions completing a subtree
-	// at a block cut do not all land on the few chains that are active at a low rate, and may use the reserves.
+	// sync brings the share and its live chains up to date with the selected set (which changes only between runs).
+	sync := func() {
+		sl, sh := int(s.setLo.Load()), int(s.setHi.Load())
+		l, h, r := sl+(sh-sl)*w/W, sl+(sh-sl)*(w+1)/W, s.reserve.Load()
+		if synced && l == lo && h == hi && r == res {
+			return
+		}
+		lo, hi, res, synced = l, h, r, true
+		live = live[:0]
+		for id := lo; id < hi; id++ {
+			if s.chains[id].value >= res {
+				live = append(live, uint32(id))
+			}
+		}
+		cursor, fillNext, resNext = 0, 0, 0
+	}
+	// retire takes a chain that is down to its reserve out of use: the next one of the share moves up.
+	retire := func(i int) {
+		id := live[i]
+		live = append(live[:i], live[i+1:]...)
+		s.nRetired.Add(1)
+		if s.retLog.CompareAndSwap(false, true) {
+			log.Printf("chain %d is down to its reserve of %d satoshis and is retired; the next chains of the set take over (further ones are counted in chains_retired)", id, res)
+		}
+	}
+	// gen makes n transactions on the chains in use: the first live chains of the share, as many as the rate asks
+	// for. A top-up (spread) goes round all live chains of the share instead, so that the transactions completing a
+	// subtree at a block cut do not all land on the few chains in use at a low rate; when the share has no live chain
+	// left it is taken from the reserves.
 	gen := func(n int, spread bool) {
 		for n > 0 {
 			k := n
@@ -965,44 +1018,60 @@ func (s *Sim) worker(w int) {
 			b.body = b.body[:k*chainTxLen]
 			rec := make([]byte, 4, 4+k*(37+txMetaLen))
 			binary.LittleEndian.PutUint32(rec, uint32(k))
-			sl, sh := int(s.setLo.Load()), int(s.setHi.Load())
-			lo, hi = sl+(sh-sl)*w/W, sl+(sh-sl)*(w+1)/W
-			act := int(s.active.Load()) / W
-			if act < 1 {
-				act = 1
-			}
-			if act > hi-lo {
-				act = hi - lo
-			}
-			res := s.reserve.Load()
-			cur, least := &cursor, res
-			if spread {
-				act, cur, least = hi-lo, &fillCursor, chainFee+1
+			sync()
+			want := min(max(1, int(s.active.Load())/W), hi-lo) // chains this thread has in use at the present rate
+			if !spread && !enough(len(live), want) {
+				s.short.CompareAndSwap(nil, &shortage{w, len(live), want})
 			}
 			made := 0
-			for ; made < k; made++ {
-				var id uint32
-				var c *chainState
-				for tries := 0; tries < act; tries++ { // the next chain that may still be spent
-					if *cur >= act {
-						*cur = 0
-					}
-					id = uint32(lo + *cur)
-					*cur++
-					if s.chains[id].value >= least {
-						c = &s.chains[id]
+			for made < k {
+				at, id := -1, uint32(0) // at: the chain's place in live, or -1 for one taken from the reserves
+				switch {
+				case !spread:
+					act := min(want, len(live))
+					if act == 0 {
 						break
 					}
+					if cursor >= act {
+						cursor = 0
+					}
+					at = cursor
+				case len(live) > 0:
+					if fillNext >= len(live) {
+						fillNext = 0
+					}
+					at = fillNext
+				default:
+					for tries := 0; tries < hi-lo && at != -2; tries++ { // the next chain that can still pay a fee
+						if resNext >= hi-lo {
+							resNext = 0
+						}
+						if id = uint32(lo + resNext); s.chains[id].value > chainFee {
+							at = -2
+						}
+						resNext++
+					}
 				}
-				if c == nil {
-					break
+				if at == -1 {
+					break // nothing left in reach
 				}
+				if at >= 0 {
+					id = live[at]
+				}
+				c := &s.chains[id]
 				parent, vout := c.prev, c.vout
 				h := buildChainTx(b.body[made*chainTxLen:(made+1)*chainTxLen], id, c, s.cfg.Mode, &rng)
 				copy(b.ids[made*32:], h[:])
 				rec = appendTxMetaEntry(rec, h, chainFee, chainTxLen, parent, vout)
-				if c.value < res {
-					s.lowChain.CompareAndSwap(0, int64(id)+1)
+				made++
+				switch {
+				case at < 0:
+				case c.value < res:
+					retire(at)
+				case spread:
+					fillNext++
+				default:
+					cursor++
 				}
 			}
 			if made < k { // every chain in reach is down to its reserve (a top-up: has nothing left)
@@ -1120,7 +1189,7 @@ func (s *Sim) Stats() map[string]any {
 		"uptime_s": time.Since(s.start).Seconds(), "rate_target": math.Float64frombits(s.rate.Load()),
 		"active_chains": s.active.Load(), "generated": s.nGen.Load(), "subtrees": s.nSubtrees.Load(),
 		"blocks": s.nBlocks.Load(), "height": t.Height, "persisted": s.persist.Load(), "behind": s.nBehind.Load(),
-		"topups": s.nTopUp.Load(), "kafka_records": s.nKafkaRec.Load(), "kafka_errors": s.nKafkaErr.Load(),
+		"topups": s.nTopUp.Load(), "chains_retired": s.nRetired.Load(), "kafka_records": s.nKafkaRec.Load(), "kafka_errors": s.nKafkaErr.Load(),
 		"post_requests": s.nPostReq.Load(), "post_txs": s.nPostTx.Load(), "post_missing": s.nPostMiss.Load(),
 		"post_seconds": float64(s.postNanos.Load()) / 1e9, "get_tx": s.nGetTx.Load(), "get_tx_missing": s.nGetTxMiss.Load(),
 		"get_subtree": s.nGetSubtree.Load(), "polls": s.nPoll.Load(), "bytes_out": s.bytesOut.Load(),

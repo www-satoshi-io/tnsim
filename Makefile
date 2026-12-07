@@ -27,8 +27,8 @@ test:
 selftest: build
 	./scripts/selftest.sh ./tnsim
 
-# The guard against chains running out of value: a load on a set too small for it must end itself cleanly, also on
-# a set of two chains.
+# Chains running out of value: worn chains must be retired, and a load on a set too small for it must end itself
+# cleanly, also on a set of two chains.
 usedup-test: build
 	./scripts/usedup-test.sh ./tnsim
 

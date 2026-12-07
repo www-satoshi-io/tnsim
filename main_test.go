@@ -70,6 +70,41 @@ func TestReserveFor(t *testing.T) {
 	}
 }
 
+// A worn chain does not make a set unusable; too few chains for the rate do.
+func TestShortThread(t *testing.T) {
+	s := &Sim{cfg: Config{Workers: 2, SubtreeSize: 32768, ChainsPerKtps: 640}}
+	res := reserveFor(2000, 2, 32768)
+	s.chains = make([]chainState, 2000)
+	for i := range s.chains {
+		s.chains[i].value = 10_000_000
+	}
+	s.chains[0].value = res - 1 // worn
+	if sh := s.shortThread(0, 2000, 300000); sh != nil {
+		t.Errorf("one worn chain of 2,000 made the set short: %+v", *sh)
+	}
+	for i := 1000; i < 1101; i++ { // 101 of the second thread's 1,000 chains
+		s.chains[i].value = res - 1
+	}
+	sh := s.shortThread(0, 2000, 300000) // every chain is asked for at this rate
+	if sh == nil || sh.thread != 1 || sh.live != 899 || sh.need != 1000 {
+		t.Errorf("101 worn chains of a thread's 1,000 at full use: %+v", sh)
+	}
+	if sh := s.shortThread(0, 2000, 1000); sh != nil { // 640 chains asked for, 320 a thread
+		t.Errorf("a rate that asks for 320 chains of a thread with 899 left was refused: %+v", *sh)
+	}
+	for i := 1000; i < 2000; i++ {
+		s.chains[i].value = res - 1
+	}
+	if sh := s.shortThread(0, 2000, 0); sh == nil || sh.live != 0 {
+		t.Errorf("a thread without chains passed: %+v", sh)
+	}
+	for need, least := range map[int]int{0: 1, 1: 1, 2: 2, 10: 9, 11: 10, 1000: 900, 4000: 3600} {
+		if !enough(least, need) || enough(least-1, need) {
+			t.Errorf("enough: %d chains asked for should need at least %d", need, least)
+		}
+	}
+}
+
 func TestHostAllowed(t *testing.T) {
 	allow := map[string]bool{"sim.internal": true}
 	for host, want := range map[string]bool{
