@@ -204,5 +204,8 @@ new chain (empty archive, state and Kafka topic) and give the indexer a fresh da
 
 ## Status
 
-Built for one bench and used there for two days; the interfaces cover what one indexer reads. No license has been
-chosen yet.
+Built for one bench and used there for two days; the interfaces cover what one indexer reads.
+
+## License
+
+MIT; see [LICENSE](LICENSE).
