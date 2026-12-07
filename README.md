@@ -1,5 +1,7 @@
 # tnsim — a simulated Teranode transaction feed
 
+![The built-in control page during a four-step run: target, generated and fetched transactions per second, the run's progress and the latest blocks](docs/control-page.png)
+
 `tnsim` produces what an indexer reads from a [Teranode](https://github.com/bsv-blockchain/teranode) v0.16.1, for a
 synthetic regtest chain, at a transaction rate you choose. It was written to load-test an Electrum indexer
 beyond what a real test node could deliver, and has been verified on its own to 1,000,000 transactions per second.
