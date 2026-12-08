@@ -26,6 +26,7 @@ test:
 # every block verified from the archive files.
 selftest: build
 	./scripts/selftest.sh ./tnsim
+	SET=D ./scripts/selftest.sh ./tnsim
 
 # Chains running out of value: worn chains must be retired, and a load on a set too small for it must end itself
 # cleanly, also on a set of two chains.

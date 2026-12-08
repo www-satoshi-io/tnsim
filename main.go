@@ -167,7 +167,7 @@ func (r *runner) start(steps []rampStep, interval time.Duration, set string, tun
 		}
 		if sh := r.s.shortThread(lo, hi, top); sh != nil {
 			err = fmt.Errorf("set %s is used up for %.0f tx/s: generator thread %d has %d chains above their reserve of %d satoshis left, fewer than nine tenths of the %d this rate asks of it (each chain got %d at funding and pays %d per transaction); ask for a lower rate, use another set or start a new chain",
-				set, top, sh.thread, sh.live, reserveFor(int(hi-lo), r.s.cfg.Workers, r.s.cfg.SubtreeSize), sh.need, r.s.cfg.ChainValue, chainFee)
+				set, top, sh.thread, sh.live, r.s.reserveOf(lo, hi), sh.need, r.s.cfg.ChainValue, r.s.cfg.Mode.cost(uint32(lo)))
 		}
 	}
 	if err != nil {
@@ -268,7 +268,18 @@ type stateHead struct {
 	SetA       uint32 `json:"set_a"`
 	SetB       uint32 `json:"set_b"`
 	AddrsA     uint64 `json:"addresses_a"`
+	SetD       uint32 `json:"set_d,omitempty"` // the last chains; set C is what lies between B and D
 }
+
+// setC and setD are the numbers of chains the flags ask for in sets C and D.
+func (c Config) setD() int {
+	if c.Mode.HasD {
+		return c.Chains - int(c.Mode.DFrom)
+	}
+	return 0
+}
+
+func (c Config) setC() int { return c.Chains - int(c.Mode.A) - int(c.Mode.B) - c.setD() }
 
 func saveState(s *Sim) error {
 	if s.cfg.StateFile == "" {
@@ -284,7 +295,11 @@ func saveState(s *Sim) error {
 		return err
 	}
 	w := bufio.NewWriterSize(f, 1<<20)
-	hd, _ := json.Marshal(stateHead{len(blocks), len(s.chains), cbExtra, s.cfg.ChainValue, s.cfg.Mode.A, s.cfg.Mode.B, s.cfg.Mode.NA})
+	var setD uint32
+	if s.cfg.Mode.HasD && len(s.chains) > int(s.cfg.Mode.DFrom) {
+		setD = uint32(len(s.chains)) - s.cfg.Mode.DFrom
+	}
+	hd, _ := json.Marshal(stateHead{len(blocks), len(s.chains), cbExtra, s.cfg.ChainValue, s.cfg.Mode.A, s.cfg.Mode.B, s.cfg.Mode.NA, setD})
 	w.Write(hd)
 	w.WriteByte('\n')
 	var b [128]byte
@@ -332,6 +347,12 @@ func loadState(s *Sim) (bool, error) {
 	}
 	if hd.ChainValue != s.cfg.ChainValue || hd.SetA != s.cfg.Mode.A || hd.SetB != s.cfg.Mode.B || hd.AddrsA != s.cfg.Mode.NA {
 		return false, fmt.Errorf("state was written with other -chain-value/-chains-a/-chains-b/-addresses-a settings (%+v)", hd)
+	}
+	// set D lies behind set C, so once it exists set C can no longer grow; a set never shrinks
+	stC := hd.Chains - int(hd.SetA) - int(hd.SetB) - int(hd.SetD)
+	if stC < 0 || int(hd.SetD) > s.cfg.setD() || (hd.SetD > 0 || s.cfg.Mode.HasD) && stC != s.cfg.setC() {
+		return false, fmt.Errorf("state has %d chains in set C and %d in set D; -chains-c %d -chains-d %d do not fit (set C is fixed once set D exists, and set D can only grow)",
+			stC, hd.SetD, s.cfg.setC(), s.cfg.setD())
 	}
 	var b [128]byte
 	s.blocks = s.blocks[:0]
@@ -386,7 +407,7 @@ func main() {
 	}
 	var cfg Config
 	var tun Tunables
-	var setA, setB, setC int
+	var setA, setB, setC, setD int
 	listenDefault := "127.0.0.1:8090"
 	if v := os.Getenv("TNSIM_LISTEN"); v != "" { // the container image sets it: there the port mapping decides who gets in
 		listenDefault = v
@@ -408,6 +429,7 @@ func main() {
 	flag.IntVar(&setA, "chains-a", 64000, "set A: chains paying to -addresses-a addresses (the tx-blaster's shape)")
 	flag.IntVar(&setB, "chains-b", 0, "set B: chains with one address each")
 	flag.IntVar(&setC, "chains-c", 0, "set C: chains paying to a new address per transaction")
+	flag.IntVar(&setD, "chains-d", 0, "set D: chains with one address each whose every transaction leaves a second output unspent at a new address (the unspent set grows)")
 	flag.Uint64Var(&cfg.Mode.NA, "addresses-a", 2, "addresses of set A")
 	flag.Uint64Var(&cfg.ChainValue, "chain-value", 10_000_000, "satoshis per chain at funding")
 	flag.Float64Var(&cfg.ChainsPerKtps, "chains-per-ktps", 640, "active chains per 1,000 tx/s (0: all funded chains)")
@@ -416,7 +438,7 @@ func main() {
 	flag.Float64Var(&tun.SlowSecs, "slow-secs", 0, "after each block POST subtree/txs answers are slow for this long (0: off)")
 	flag.DurationVar(&tun.SlowMin, "slow-min", 600*time.Millisecond, "slow answer: minimum")
 	flag.DurationVar(&tun.SlowMax, "slow-max", 1500*time.Millisecond, "slow answer: maximum")
-	runSet := flag.String("set", "A", "chain set of a -ramp run")
+	runSet := flag.String("set", "A", "chain set of a -ramp run: A, B, C or D")
 	flag.StringVar(&cfg.MinerTag, "miner", "/tnsim/", "miner tag in header JSON")
 	ramp := flag.String("ramp", "", "start a run at once: <tps>:<seconds>[,<tps>:<seconds>…] (otherwise POST /sim/run)")
 	exitAfter := flag.Bool("exit-after-run", false, "exit when the -ramp run is complete")
@@ -424,8 +446,8 @@ func main() {
 	if cfg.SubtreeSize&(cfg.SubtreeSize-1) != 0 || cfg.SubtreeSize < 2 || cfg.SubtreeSize > 1<<24 {
 		log.Fatalf("-subtree-size must be a power of two up to 2^24")
 	}
-	if setA < 0 || setB < 0 || setC < 0 || cfg.Mode.NA == 0 || setA+setB+setC == 0 {
-		log.Fatalf("-chains-a/-b/-c must not be negative, one must be set, and -addresses-a must be at least 1")
+	if setA < 0 || setB < 0 || setC < 0 || setD < 0 || cfg.Mode.NA == 0 || setA+setB+setC+setD == 0 {
+		log.Fatalf("-chains-a/-b/-c/-d must not be negative, one must be set, and -addresses-a must be at least 1")
 	}
 	if cfg.Workers < 1 || cfg.Workers > 4096 || cfg.KeepBlocks < 0 || cfg.BlockInterval < time.Second {
 		log.Fatalf("-workers must be 1 to 4096, -keep-blocks not negative and -block-interval at least 1s")
@@ -436,18 +458,21 @@ func main() {
 	if err := tun.check(); err != nil {
 		log.Fatalf("flags: %v", err)
 	}
-	if int64(setA)+int64(setB)+int64(setC) >= specialID {
+	if int64(setA)+int64(setB)+int64(setC)+int64(setD) >= specialID {
 		log.Fatalf("too many chains")
 	}
+	cfg.Mode.A, cfg.Mode.B, cfg.Chains = uint32(setA), uint32(setB), setA+setB+setC+setD
+	cfg.Mode.DFrom, cfg.Mode.HasD = uint32(setA+setB+setC), setD > 0
 	// a chain's value must be more than its reserve, or no run could ever start on its set; said before anything is funded
 	for _, set := range []struct {
 		name string
 		n    int
-	}{{"A", setA}, {"B", setB}, {"C", setC}} {
+		cost uint64
+	}{{"A", setA, chainFee}, {"B", setB, chainFee}, {"C", setC, chainFee}, {"D", setD, chainFee + dustValue}} {
 		if set.n < cfg.Workers {
 			continue // empty, or too small for the generator threads: a run on it is refused with that reason
 		}
-		if res := reserveFor(set.n, cfg.Workers, cfg.SubtreeSize); cfg.ChainValue <= res {
+		if res := reserveFor(set.n, cfg.Workers, cfg.SubtreeSize, set.cost); cfg.ChainValue <= res {
 			log.Fatalf("-chain-value %d is too small for set %s (%d chains, %d generator threads, subtrees of %d): each chain keeps a reserve of %d satoshis for completing subtrees at block cuts, so it needs more than that", cfg.ChainValue, set.name, set.n, cfg.Workers, cfg.SubtreeSize, res)
 		}
 	}
@@ -457,7 +482,6 @@ func main() {
 			allow[h] = true
 		}
 	}
-	cfg.Mode.A, cfg.Mode.B, cfg.Chains = uint32(setA), uint32(setB), setA+setB+setC
 
 	s := NewSim(cfg)
 	s.tun.Store(&tun)
@@ -558,7 +582,7 @@ func main() {
 	s.Run()
 	if have := len(s.chains); have < cfg.Chains {
 		if have > 0 && have < setA+setB {
-			log.Fatalf("state has %d chains: only set C can grow", have)
+			log.Fatalf("state has %d chains: only the last set can grow", have)
 		}
 		s.chains = append(s.chains, make([]chainState, cfg.Chains-have)...)
 		s.fund(have, cfg.Chains)
@@ -566,7 +590,7 @@ func main() {
 			log.Printf("state save failed: %v", err)
 		}
 	}
-	for _, set := range []string{"A", "B", "C"} {
+	for _, set := range []string{"A", "B", "C", "D"} {
 		if lo, hi, err := s.setRange(set); err == nil {
 			s.selectSet(lo, hi)
 			break

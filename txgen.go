@@ -8,16 +8,19 @@ import (
 // indexer that does not execute scripts cannot tell them from signed ones. Never usable on a real network.
 
 const (
-	chainTxLen = 192
-	chainFee   = 22
-	offPrev    = 5
-	offVout    = 37
-	offR       = 48 // 32 filler bytes; [0:4] chain id, [4:12] per-chain counter
-	offS       = 82
-	offPub     = 116
-	offValue   = 154
-	offPkh     = 166
-	specialID  = 0xffffffff // chain id written into funding transactions
+	chainTxLen  = 192
+	chainTxLenD = 226 // a transaction of set D: a second output, which is never spent
+	chainFee    = 22
+	dustValue   = 1   // satoshis of that second output
+	offDust     = 188 // where it starts: value, script length, script
+	offPrev     = 5
+	offVout     = 37
+	offR        = 48 // 32 filler bytes; [0:4] chain id, [4:12] per-chain counter
+	offS        = 82
+	offPub      = 116
+	offValue    = 154
+	offPkh      = 166
+	specialID   = 0xffffffff // chain id written into funding transactions
 )
 
 var chainTpl = func() [chainTxLen]byte {
@@ -39,25 +42,64 @@ var chainTpl = func() [chainTxLen]byte {
 	return t
 }()
 
-// AddrMode selects the locking scripts of chain transactions. The funded chains form three sets, each with its
-// own address shape, so one simulated chain (and one indexer database) serves all three workloads:
+// set D's transaction: the chain transaction with a second output of dustValue satoshis.
+var chainTplD = func() [chainTxLenD]byte {
+	var t [chainTxLenD]byte
+	copy(t[:], chainTpl[:offDust]) // everything before the locktime
+	t[153] = 2                     // two outputs
+	t[offDust] = dustValue
+	t[offDust+8] = 0x19
+	copy(t[offDust+9:], []byte{0x76, 0xa9, 0x14})
+	t[offDust+32], t[offDust+33] = 0x88, 0xac
+	return t
+}()
+
+// AddrMode selects the shape of chain transactions. The funded chains form up to four sets, each with its own
+// shape, so one simulated chain (and one indexer database) serves all workloads:
 //
-//	set A, chains [0, A):     chain i pays to address i % NA (the tx-blaster's shape: a few addresses with huge histories)
-//	set B, chains [A, A+B):   one address per chain
-//	set C, chains [A+B, …):   a new address for every transaction
+//	set A, chains [0, A):       chain i pays to address i % NA (the tx-blaster's shape: a few addresses with huge histories)
+//	set B, chains [A, A+B):     one address per chain
+//	set C, chains [A+B, DFrom): a new address for every transaction
+//	set D, chains [DFrom, …):   one address per chain, and every transaction leaves a second output of dustValue
+//	                            satoshis unspent at a new address: the unspent set grows by one output per transaction
 type AddrMode struct {
-	A, B uint32
-	NA   uint64
+	A, B  uint32
+	NA    uint64
+	DFrom uint32 // the first chain of set D
+	HasD  bool   // without it set C runs to the last chain
 }
 
+func (m AddrMode) isD(chain uint32) bool { return m.HasD && chain >= m.DFrom }
+
+// key is the address of the chain output of transaction n of a chain.
 func (m AddrMode) key(chain uint32, n uint64) uint64 {
 	switch {
 	case chain < m.A:
 		return uint64(chain) % m.NA
 	case chain < m.A+m.B:
 		return 1<<60 | uint64(chain)
+	case m.isD(chain):
+		return 1<<59 | uint64(chain)
 	}
 	return mix64(uint64(chain)<<32^n) | 1<<63
+}
+
+// dustKey is the address of the output that transaction n of a set-D chain leaves unspent: a new one every time.
+func dustKey(chain uint32, n uint64) uint64 { return mix64(uint64(chain)<<32^n) | 1<<63 }
+
+// cost is what one transaction takes from its chain's value; txLen is its length.
+func (m AddrMode) cost(chain uint32) uint64 {
+	if m.isD(chain) {
+		return chainFee + dustValue
+	}
+	return chainFee
+}
+
+func (m AddrMode) txLen(chain uint32) int {
+	if m.isD(chain) {
+		return chainTxLenD
+	}
+	return chainTxLen
 }
 
 func pkhFromKey(k uint64, out []byte) {
@@ -85,10 +127,17 @@ type chainState struct {
 	vout  uint32
 }
 
-// buildChainTx writes the next transaction of chain id into dst (chainTxLen bytes), advances the chain and
+// buildChainTx writes the next transaction of chain id into dst (mode.txLen(id) bytes), advances the chain and
 // returns the txid.
 func buildChainTx(dst []byte, id uint32, c *chainState, mode AddrMode, rng *wyrand) Hash {
-	copy(dst, chainTpl[:])
+	n := chainTxLen
+	if mode.isD(id) {
+		n = chainTxLenD
+		copy(dst, chainTplD[:])
+		pkhFromKey(dustKey(id, c.n), dst[offDust+12:offDust+32])
+	} else {
+		copy(dst, chainTpl[:])
+	}
 	copy(dst[offPrev:], c.prev[:])
 	binary.LittleEndian.PutUint32(dst[offVout:], c.vout)
 	binary.LittleEndian.PutUint32(dst[offR:], id)
@@ -105,10 +154,10 @@ func buildChainTx(dst []byte, id uint32, c *chainState, mode AddrMode, rng *wyra
 	binary.LittleEndian.PutUint64(dst[offPub+9:], mix64(pk))
 	binary.LittleEndian.PutUint64(dst[offPub+17:], mix64(pk+1))
 	binary.LittleEndian.PutUint64(dst[offPub+25:], mix64(pk+2))
-	v := c.value - chainFee
+	v := c.value - mode.cost(id)
 	binary.LittleEndian.PutUint64(dst[offValue:], v)
 	pkhFromKey(mode.key(id, c.n), dst[offPkh:offPkh+20])
-	h := dsha(dst[:chainTxLen])
+	h := dsha(dst[:n])
 	c.prev, c.value, c.vout = h, v, 0
 	c.n++
 	return h
@@ -116,17 +165,17 @@ func buildChainTx(dst []byte, id uint32, c *chainState, mode AddrMode, rng *wyra
 
 // isChainTx reports whether b has the fixed layout buildChainTx writes.
 func isChainTx(b []byte) bool {
-	return len(b) == chainTxLen && b[4] == 1 && b[41] == 107 && b[153] == 1 && b[162] == 0x19 &&
-		binary.LittleEndian.Uint32(b[offR:]) != specialID
+	return (len(b) == chainTxLen && b[153] == 1 || len(b) == chainTxLenD && b[153] == 2) &&
+		b[4] == 1 && b[41] == 107 && b[162] == 0x19 && binary.LittleEndian.Uint32(b[offR:]) != specialID
 }
 
 const efMarker = "\x00\x00\x00\x00\x00\xef"
 
 // chainTxEF returns the Extended Format (BIP-239) form of a chain transaction: the previous output's value and
-// locking script follow each input. Both are derived from the transaction itself (value + fee; the chain's
-// previous address).
+// locking script follow each input. Both are derived from the transaction itself (the outputs' values + fee; the
+// chain's previous address).
 func chainTxEF(b []byte, mode AddrMode) []byte {
-	return appendChainTxEF(make([]byte, 0, chainTxLen+40), b, mode)
+	return appendChainTxEF(make([]byte, 0, len(b)+40), b, mode)
 }
 
 // appendChainTxEF appends the Extended Format form of chain transaction b (which must not alias out's spare capacity).
@@ -136,7 +185,11 @@ func appendChainTxEF(out, b []byte, mode AddrMode) []byte {
 	out = append(out, b[0:4]...)
 	out = append(out, efMarker...)
 	out = append(out, b[4:153]...)
-	out = binary.LittleEndian.AppendUint64(out, binary.LittleEndian.Uint64(b[offValue:])+chainFee)
+	spent := binary.LittleEndian.Uint64(b[offValue:]) + chainFee
+	if b[153] == 2 {
+		spent += binary.LittleEndian.Uint64(b[offDust:])
+	}
+	out = binary.LittleEndian.AppendUint64(out, spent)
 	out = append(out, 0x19)
 	var prevN uint64
 	if n > 0 {

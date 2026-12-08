@@ -66,7 +66,8 @@ type batch struct {
 	n    int
 	ids  []byte   // n*32
 	body []byte   // standard-format transactions back to back
-	lens []uint32 // nil: every transaction is chainTxLen long
+	lens []uint32 // nil: every transaction is tl bytes long
+	tl   int
 	fees []uint32 // nil: every fee is chainFee
 	done chan struct{}
 	key  []byte // txmeta Kafka record of the batch, published once its transactions are served by the API
@@ -215,7 +216,7 @@ func NewSim(cfg Config) *Sim {
 		s.fill[i] = make(chan int, 4)
 	}
 	s.pool.New = func() any {
-		return &batch{ids: make([]byte, 0, 1024*32), body: make([]byte, 0, 1024*chainTxLen)}
+		return &batch{ids: make([]byte, 0, 1024*32), body: make([]byte, 0, 1024*chainTxLenD)}
 	}
 	g := blockRec{Header: genesisHeader, Hash: dsha(genesisHeader[:]), Height: 0, TxCount: 1, Size: 285,
 		Time: 1296688602, Nonce: 2}
@@ -234,26 +235,38 @@ const minReserveTxs = 4096
 // its place. Top-ups, too, are taken from chains above their reserve while a thread has any; the reserves are used
 // only once it has none, and by then the run is ending (see shortage). The reserves of the smallest thread's share
 // cover three top-ups: one that may be in progress at that moment, and the two that closing the run can still ask for.
-func reserveFor(n, workers, subtreeSize int) uint64 {
+// cost is what one transaction takes from a chain of the set.
+func reserveFor(n, workers, subtreeSize int, cost uint64) uint64 {
 	workers = max(1, workers)
 	share := max(1, n/workers)
 	perThread := (subtreeSize + workers - 1) / workers
 	txs := (3*perThread+share-1)/share + 1
-	return uint64(max(minReserveTxs, txs)) * chainFee
+	return uint64(max(minReserveTxs, txs)) * cost
 }
 
-// setRange returns the chains [lo, hi) of set "A", "B" or "C".
+// reserveOf returns the reserve of the chains of the set [lo, hi).
+func (s *Sim) reserveOf(lo, hi int64) uint64 {
+	return reserveFor(int(hi-lo), s.cfg.Workers, s.cfg.SubtreeSize, s.cfg.Mode.cost(uint32(lo)))
+}
+
+// setRange returns the chains [lo, hi) of set "A", "B", "C" or "D".
 func (s *Sim) setRange(name string) (lo, hi int64, err error) {
 	a, b, n := int64(s.cfg.Mode.A), int64(s.cfg.Mode.B), int64(len(s.chains))
+	d := n // where set C ends and set D starts
+	if s.cfg.Mode.HasD {
+		d = int64(s.cfg.Mode.DFrom)
+	}
 	switch name {
 	case "A":
 		lo, hi = 0, a
 	case "B":
 		lo, hi = a, a+b
 	case "C":
-		lo, hi = a+b, n
+		lo, hi = a+b, d
+	case "D":
+		lo, hi = d, n
 	default:
-		return 0, 0, fmt.Errorf("set: A, B or C")
+		return 0, 0, fmt.Errorf("set: A, B, C or D")
 	}
 	hi = min(hi, n)
 	lo = min(lo, hi)
@@ -288,7 +301,7 @@ func enough(live, need int) bool { return live >= (max(1, need)*9+9)/10 }
 // for the rate tps. Call it while nothing is generated.
 func (s *Sim) shortThread(lo, hi int64, tps float64) *shortage {
 	w := int64(s.cfg.Workers)
-	res := reserveFor(int(hi-lo), s.cfg.Workers, s.cfg.SubtreeSize)
+	res := s.reserveOf(lo, hi)
 	perThread := max(1, s.activeFor(tps, hi-lo)/w)
 	for t := int64(0); t < w; t++ {
 		a, b := lo+(hi-lo)*t/w, lo+(hi-lo)*(t+1)/w
@@ -309,7 +322,7 @@ func (s *Sim) shortThread(lo, hi int64, tps float64) *shortage {
 func (s *Sim) selectSet(lo, hi int64) {
 	s.setLo.Store(lo)
 	s.setHi.Store(hi)
-	s.reserve.Store(reserveFor(int(hi-lo), s.cfg.Workers, s.cfg.SubtreeSize))
+	s.reserve.Store(s.reserveOf(lo, hi))
 }
 
 func (s *Sim) setRate(tps float64) {
@@ -377,13 +390,14 @@ func (s *Sim) appendBatch(b *batch) {
 		copy(st.ids[st.n*32:], b.ids[pos*32:(pos+k)*32])
 		base := uint32(len(st.body))
 		if b.lens == nil {
-			st.body = append(st.body, b.body[off:off+k*chainTxLen]...)
+			tl := b.tl
+			st.body = append(st.body, b.body[off:off+k*tl]...)
 			for i := 0; i < k; i++ {
-				st.offs[st.n+i+1] = base + uint32((i+1)*chainTxLen)
+				st.offs[st.n+i+1] = base + uint32((i+1)*tl)
 				st.fees[st.n+i] = chainFee
 			}
 			st.feeSum += uint64(k) * chainFee
-			off += k * chainTxLen
+			off += k * tl
 		} else {
 			o := base
 			for i := 0; i < k; i++ {
@@ -969,6 +983,8 @@ func (s *Sim) worker(w int) {
 	var (
 		lo, hi   int      // the worker's share of the selected set
 		res      uint64   // the reserve of the set's chains
+		cost     uint64   // what one transaction takes from a chain of the set
+		tl       int      // the length of the set's transactions
 		synced   bool     // lo, hi, res and live belong to the selected set
 		live     []uint32 // the chains of the share that are above their reserve, in order; the first ones are in use
 		cursor   int      // the next chain of the ones in use, live[:act]
@@ -984,6 +1000,7 @@ func (s *Sim) worker(w int) {
 			return
 		}
 		lo, hi, res, synced = l, h, r, true
+		cost, tl = s.cfg.Mode.cost(uint32(lo)), s.cfg.Mode.txLen(uint32(lo))
 		live = live[:0]
 		for id := lo; id < hi; id++ {
 			if s.chains[id].value >= res {
@@ -1015,10 +1032,11 @@ func (s *Sim) worker(w int) {
 			b := s.pool.Get().(*batch)
 			b.n = k
 			b.ids = b.ids[:k*32]
-			b.body = b.body[:k*chainTxLen]
+			sync()
+			b.tl = tl
+			b.body = b.body[:k*tl]
 			rec := make([]byte, 4, 4+k*(37+txMetaLen))
 			binary.LittleEndian.PutUint32(rec, uint32(k))
-			sync()
 			want := min(max(1, int(s.active.Load())/W), hi-lo) // chains this thread has in use at the present rate
 			if !spread && !enough(len(live), want) {
 				s.short.CompareAndSwap(nil, &shortage{w, len(live), want})
@@ -1046,7 +1064,7 @@ func (s *Sim) worker(w int) {
 						if resNext >= hi-lo {
 							resNext = 0
 						}
-						if id = uint32(lo + resNext); s.chains[id].value > chainFee {
+						if id = uint32(lo + resNext); s.chains[id].value > cost {
 							at = -2
 						}
 						resNext++
@@ -1060,9 +1078,9 @@ func (s *Sim) worker(w int) {
 				}
 				c := &s.chains[id]
 				parent, vout := c.prev, c.vout
-				h := buildChainTx(b.body[made*chainTxLen:(made+1)*chainTxLen], id, c, s.cfg.Mode, &rng)
+				h := buildChainTx(b.body[made*tl:(made+1)*tl], id, c, s.cfg.Mode, &rng)
 				copy(b.ids[made*32:], h[:])
-				rec = appendTxMetaEntry(rec, h, chainFee, chainTxLen, parent, vout)
+				rec = appendTxMetaEntry(rec, h, chainFee, uint64(tl), parent, vout)
 				made++
 				switch {
 				case at < 0:
@@ -1077,14 +1095,14 @@ func (s *Sim) worker(w int) {
 			if made < k { // every chain in reach is down to its reserve (a top-up: has nothing left)
 				if spread {
 					// a subtree cannot be completed, so no further block can be cut: there is nothing to continue
-					log.Fatalf("chains %d..%d have no value left (each got -chain-value at funding and pays %d satoshis per transaction): start a new chain", lo, hi-1, chainFee)
+					log.Fatalf("chains %d..%d have no value left (each got -chain-value at funding and pays %d satoshis per transaction): start a new chain", lo, hi-1, cost)
 				}
 				n = 0
 				if made == 0 {
 					s.pool.Put(b)
 					return
 				}
-				b.n, b.ids, b.body = made, b.ids[:made*32], b.body[:made*chainTxLen]
+				b.n, b.ids, b.body = made, b.ids[:made*32], b.body[:made*tl]
 				binary.LittleEndian.PutUint32(rec, uint32(made))
 			}
 			b.key = append(make([]byte, 0, 32), b.ids[:32]...)

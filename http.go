@@ -266,14 +266,14 @@ func (s *Sim) Handler(ws http.Handler) http.Handler {
 		st.mu.RLock()
 		ef := st.height > s.persist.Load() && !s.tun.Load().PostStd
 		st.mu.RUnlock()
-		var one [chainTxLen]byte
+		var one [chainTxLenD]byte
 		for i := 0; i < len(ids); i += 32 {
 			var found bool
 			start := len(out)
 			if out, found = s.lookup(ids[i:i+32], out); found && ef {
 				if b := out[start:]; isChainTx(b) {
-					copy(one[:], b)
-					out = appendChainTxEF(out[:start], one[:], s.cfg.Mode)
+					n := copy(one[:], b)
+					out = appendChainTxEF(out[:start], one[:n], s.cfg.Mode)
 				} else {
 					s.spMu.RLock()
 					sp, ok := s.special[Hash(ids[i:i+32])]

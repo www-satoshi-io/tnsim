@@ -227,7 +227,8 @@ function estimate() {
   const secs = st.reduce((a, [, s]) => a + s, 0), txs = st.reduce((a, [t, s]) => a + t * s, 0);
   const dur = secs >= 120 ? (secs / 60).toFixed(secs % 60 ? 1 : 0) + " minutes" : secs + " seconds";
   let s = "This run: " + dur + ", about " + fmt(txs) + " transactions";
-  s += info.data ? ", about " + (txs * (info.tx_bytes + 48) / 1e9).toFixed(1) + " GB of archive files (never pruned)." : " (no archive files: this simulator has no archive directory).";
+  const set = document.querySelector("input[name=set]:checked"), bytes = set && set.value === "D" ? info.tx_bytes_d : info.tx_bytes;
+  s += info.data ? ", about " + (txs * (bytes + 48) / 1e9).toFixed(1) + " GB of archive files (never pruned)." : " (no archive files: this simulator has no archive directory).";
   $("est").textContent = s;
   return true;
 }
@@ -236,11 +237,13 @@ function setup() {
   $("where").textContent = location.host;
   document.title = "tnsim · " + location.host;
   const desc = { A: n => fmt(n) + " chains paying to " + fmt(info.addresses_a) + " addresses: a few very busy addresses",
-                 B: n => fmt(n) + " chains with one address each", C: n => fmt(n) + " chains, a new address for every transaction" };
+                 B: n => fmt(n) + " chains with one address each", C: n => fmt(n) + " chains, a new address for every transaction",
+                 D: n => fmt(n) + " chains; every transaction leaves one output unspent, so the unspent set grows" };
   let first = true;
-  for (const k of ["A", "B", "C"]) {
+  for (const k of ["A", "B", "C", "D"]) {
     const n = info.sets[k], r = el("input", { type: "radio", name: "set", value: k, disabled: !n });
     if (n && first) { r.checked = true; first = false; }
+    r.onchange = estimate;
     $("sets").append(el("label", { className: "set" }, r, el("b", { textContent: "Set " + k }), el("span", { textContent: n ? desc[k](n) : "no chains funded in this simulator" })));
   }
   const steps_ = $("steps");
@@ -254,7 +257,7 @@ function setup() {
   $("slowsecs").value = t.slow_secs; $("slowmin").value = t.slow_min_ms; $("slowmax").value = t.slow_max_ms;
   const cfg = ["Version " + info.version + " (" + info.go + ")", "Kafka: " + (info.kafka || "off"), "Archive: " + (info.data || "off"),
     "State file: " + (info.state || "off"), "Subtrees of " + fmt(info.subtree_size) + " transactions", fmt(info.workers) + " generator threads",
-    "Transactions of " + info.tx_bytes + " bytes, fee " + info.tx_fee + " satoshis", "Last " + info.keep_blocks + " archived blocks kept in memory"];
+    "Transactions of " + info.tx_bytes + " bytes (set D: " + info.tx_bytes_d + "), fee " + info.tx_fee + " satoshis", "Last " + info.keep_blocks + " archived blocks kept in memory"];
   for (const c of cfg) $("cfg").append(el("div", { textContent: c }));
   const lg = $("legend");
   for (const [name, i] of SERIES) { const k = el("i"); k.style.borderColor = "var(--s" + i + ")"; lg.append(el("span", null, k, name + " ", el("b", { id: "lg" + i, textContent: "–" }))); }

@@ -256,6 +256,18 @@ func goldenMain(args []string) int {
 		binary.LittleEndian.Uint64(efo[159:]) == 1000000, "")
 	back, used := efToStd(efo, make([]byte, 0, 512))
 	check("own chain tx EF converts back to the standard bytes", used == len(efo) && bytes.Equal(back, tx[:]), "")
+	// set D: a second output of dustValue satoshis, never spent
+	md := AddrMode{A: 10, NA: 2, DFrom: 20, HasD: true}
+	cd := chainState{value: 1000000, n: 1}
+	var txd [chainTxLenD]byte
+	idd := buildChainTx(txd[:], 25, &cd, md, &rng)
+	check("own set-D tx parses, 226 bytes, two outputs", txLen(txd[:]) == chainTxLenD && dsha(txd[:]) == idd && isChainTx(txd[:]) && txd[153] == 2 &&
+		binary.LittleEndian.Uint64(txd[offValue:]) == 1000000-chainFee-dustValue && binary.LittleEndian.Uint64(txd[offDust:]) == dustValue &&
+		cd.value == 1000000-chainFee-dustValue && cd.vout == 0, "")
+	efd := chainTxEF(txd[:], md)
+	backd, usedd := efToStd(efd, make([]byte, 0, 512))
+	check("own set-D tx EF: +40 bytes, spends value + fee + the unspent output, converts back", len(efd) == chainTxLenD+40 &&
+		binary.LittleEndian.Uint64(efd[159:]) == 1000000 && usedd == len(efd) && bytes.Equal(backd, txd[:]), "")
 	gb, gu := efToStd(ef, make([]byte, 0, 512))
 	check("real EF answer converts back to the real standard bytes", gu == len(ef) && txLen(ans) > 0 && bytes.Equal(gb, ans[:txLen(ans)]), "")
 	cbx := buildCoinbase(258, 1, []txOut{{5000000000, p2pkh(1)}})

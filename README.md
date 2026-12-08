@@ -33,7 +33,7 @@ Build (Go 1.24 or newer) and check, or install with `go install github.com/www-s
 ```sh
 make build        # ./tnsim
 make test         # golden checks against captures from a real Teranode, unit tests
-make selftest     # a short load on 127.0.0.1, every transaction and block verified
+make selftest     # short loads on 127.0.0.1 (sets A and D), every transaction and block verified
 make usedup-test  # chains running out of value: worn ones are retired, a load ends itself cleanly
 ```
 
@@ -79,16 +79,19 @@ A run is a ramp: a list of `<tx/s>:<seconds>` steps. During the run a block is c
 default); after the last step the simulator closes the open block, waits until the archive is complete, saves its state
 and returns to `idle`. Start a run with `POST /sim/run` or with `-ramp` on the command line.
 
-Three workloads are available as chain sets, chosen per run with `set`:
+Four workloads are available as chain sets, chosen per run with `set`:
 
 | Set | Flag | Shape |
 |---|---|---|
 | A | `-chains-a` (default 64,000) | all chains pay to `-addresses-a` addresses (default 2): two very busy addresses, the shape of a transaction blaster |
 | B | `-chains-b` (default 0) | one address per chain |
 | C | `-chains-c` (default 0) | a new address for every transaction |
+| D | `-chains-d` (default 0) | one address per chain, and every transaction leaves a second output of 1 satoshi unspent at a new address: the unspent set grows by one output per transaction |
 
 Every transaction has one input and one P2PKH output, is 192 bytes long and pays a fee of 22 satoshis; each spends the
-previous transaction of its chain. The number of chains in use follows the rate: `-chains-per-ktps` chains per 1,000 tx/s
+previous transaction of its chain. In sets A, B and C the unspent set therefore stays as small as the number of
+chains. Set D is the workload that grows it: its transactions have a second P2PKH output that nothing ever spends
+(226 bytes, the same fee). The number of chains in use follows the rate: `-chains-per-ktps` chains per 1,000 tx/s
 (default 640), bounded by the set. All chains are funded once, in blocks 1 and 2 of a new chain.
 
 ## Control API
@@ -113,7 +116,7 @@ Parameters of `/sim/run`:
 | Parameter | Meaning | Default |
 |---|---|---|
 | `ramp` | `<tx/s>:<seconds>[,…]`; a rate of 0 is a pause | required |
-| `set` | `A`, `B` or `C` | `A` |
+| `set` | `A`, `B`, `C` or `D` | `A` |
 | `interval` | block interval, at least `1s` | `-block-interval` |
 | `persist_base`, `persist_per_mtx` | the archive becomes visible (`block_persister_height` rises) this long after a block's header: fixed part plus a part per million transactions | `3s`, `700ms` |
 | `dip_secs`, `dip_frac` | after each block the feed runs at `dip_frac` of the rate for `dip_secs` seconds | off, `0.28` |
@@ -141,7 +144,7 @@ line every 10 seconds.
 | `-kafka` | empty = no Kafka | brokers for the `txmeta` topic (created with `-kafka-partitions` 32 and `-kafka-retention-ms` 900000 if missing); a broker of its own, never one a real node uses |
 | `-data` | empty = no files | archive root |
 | `-state` | empty = not saved | chain state file; with it a restart continues the same chain |
-| `-chains-a`, `-chains-b`, `-chains-c`, `-addresses-a` | 64000, 0, 0, 2 | the chain sets; they are fixed once a chain exists (only set C can grow) |
+| `-chains-a`, `-chains-b`, `-chains-c`, `-chains-d`, `-addresses-a` | 64000, 0, 0, 0, 2 | the chain sets; they are fixed once a chain exists, except that the last set can grow: set C while there is no set D, set D afterwards. Set D can be added to an existing chain |
 | `-chain-value` | 10,000,000 | satoshis per chain at funding; must be more than a chain's reserve (see Known limits) |
 | `-subtree-size` | 32768 | leaves per subtree, a power of two |
 | `-block-interval` | `60s` | block interval during a run |
@@ -191,10 +194,10 @@ line every 10 seconds.
 Measured on a 56-vCPU virtual machine (AMD EPYC 7573X) with the probe on the same machine and 30-second blocks:
 200,000, 500,000 and 1,000,000 tx/s were delivered and verified in full (Kafka ADDs = fetched = generated, nothing
 bad); the simulator itself used about 2.5 cores at 500,000 tx/s. With an indexer under test it has run ramps to
-300,000 tx/s in all three workloads.
+300,000 tx/s in workloads A, B and C.
 
 - Disk: the archive grows by about 240 bytes per transaction (192 in `.subtreeData`, 48 in `.subtree`), so about
-  260 GB per hour at 300,000 tx/s. Nothing is pruned.
+  260 GB per hour at 300,000 tx/s; 274 bytes per transaction of set D. Nothing is pruned.
 - Memory: every transaction of the open block and of the last `-keep-blocks` persisted blocks is held (192 bytes plus
   index entries each).
 - Redpanda needs room under the kernel's `fs.aio-max-nr`; a second broker on one host can fail at start with
@@ -211,7 +214,7 @@ new chain (empty archive, state and Kafka topic) and give the indexer a fresh da
 
 ## Known limits
 
-- A chain lasts `-chain-value` / 22 transactions (about 454,000 at the default). The last part of it is a reserve for
+- A chain lasts `-chain-value` / 22 transactions (about 454,000 at the default; / 23 in set D). The last part of it is a reserve for
   the transactions that complete a subtree at a block cut: 4,096 transactions, more on a set that has few chains per
   generator thread (two chains on two threads keep about 49,000 each). A run spends a chain only down to its reserve;
   the chain is then retired and the next one of the set takes its place (`chains_retired` counts them). The chains at

@@ -57,11 +57,11 @@ func TestTunablesCheck(t *testing.T) {
 
 // The reserves of the smallest generator thread's share must cover three top-ups, whatever the set's size.
 func TestReserveFor(t *testing.T) {
-	if got := reserveFor(64000, 28, 32768); got != minReserveTxs*chainFee {
+	if got := reserveFor(64000, 28, 32768, chainFee); got != minReserveTxs*chainFee {
 		t.Errorf("default set: reserve %d, want the minimum %d", got, minReserveTxs*chainFee)
 	}
 	for _, c := range []struct{ n, workers, subtree int }{{2, 2, 32768}, {100, 28, 32768}, {3, 2, 1024}, {64000, 28, 32768}, {28, 28, 1 << 20}, {5, 1, 2}} {
-		txs := int(reserveFor(c.n, c.workers, c.subtree) / chainFee)
+		txs := int(reserveFor(c.n, c.workers, c.subtree, chainFee) / chainFee)
 		share, perThread := c.n/c.workers, (c.subtree+c.workers-1)/c.workers
 		if txs < minReserveTxs || share*txs < 3*perThread {
 			t.Errorf("%d chains, %d threads, subtrees of %d: a reserve of %d transactions does not cover three top-ups of %d on %d chains",
@@ -73,7 +73,7 @@ func TestReserveFor(t *testing.T) {
 // A worn chain does not make a set unusable; too few chains for the rate do.
 func TestShortThread(t *testing.T) {
 	s := &Sim{cfg: Config{Workers: 2, SubtreeSize: 32768, ChainsPerKtps: 640}}
-	res := reserveFor(2000, 2, 32768)
+	res := reserveFor(2000, 2, 32768, chainFee)
 	s.chains = make([]chainState, 2000)
 	for i := range s.chains {
 		s.chains[i].value = 10_000_000
@@ -102,6 +102,41 @@ func TestShortThread(t *testing.T) {
 		if !enough(least, need) || enough(least-1, need) {
 			t.Errorf("enough: %d chains asked for should need at least %d", need, least)
 		}
+	}
+}
+
+// Set D lies behind set C; its transactions cost one satoshi more and are 34 bytes longer.
+func TestSetD(t *testing.T) {
+	s := &Sim{cfg: Config{Workers: 2, SubtreeSize: 32768, Mode: AddrMode{A: 10, B: 20, NA: 2, DFrom: 60, HasD: true}}}
+	s.chains = make([]chainState, 100)
+	for name, want := range map[string][2]int64{"A": {0, 10}, "B": {10, 30}, "C": {30, 60}, "D": {60, 100}} {
+		if lo, hi, err := s.setRange(name); err != nil || lo != want[0] || hi != want[1] {
+			t.Errorf("set %s: chains %d..%d (%v), want %d..%d", name, lo, hi, err, want[0], want[1])
+		}
+	}
+	m := s.cfg.Mode
+	if m.cost(59) != chainFee || m.cost(60) != chainFee+dustValue || m.txLen(59) != chainTxLen || m.txLen(60) != chainTxLenD {
+		t.Errorf("cost and length of sets C and D")
+	}
+	if s.reserveOf(60, 100) != s.reserveOf(30, 70)/chainFee*(chainFee+dustValue) {
+		t.Errorf("the reserve of set D must count its dearer transactions")
+	}
+	s.cfg.Mode.HasD = false
+	if lo, hi, err := s.setRange("C"); err != nil || lo != 30 || hi != 100 {
+		t.Errorf("without set D, set C runs to the last chain: %d..%d (%v)", lo, hi, err)
+	}
+	if _, _, err := s.setRange("D"); err == nil {
+		t.Errorf("set D without chains was accepted")
+	}
+	// the chain of a set-D transaction: each spends output 0 of the one before, and the unspent outputs' addresses differ
+	rng := wyrand(3)
+	c := chainState{value: 10_000_000, n: 1}
+	var a, b [chainTxLenD]byte
+	ida := buildChainTx(a[:], 70, &c, m, &rng)
+	buildChainTx(b[:], 70, &c, m, &rng)
+	if !bytes.Equal(b[offPrev:offPrev+32], ida[:]) || b[offVout] != 0 || bytes.Equal(a[offDust+12:offDust+32], b[offDust+12:offDust+32]) ||
+		!bytes.Equal(a[offPkh:offPkh+20], b[offPkh:offPkh+20]) || c.value != 10_000_000-2*(chainFee+dustValue) {
+		t.Errorf("set-D chain: wrong previous output, addresses or value")
 	}
 }
 
